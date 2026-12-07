@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { api, cover, fmt, fmtTime, isMobile } from "../api";
 import type { Detail, Episode, Post, VideoCard } from "../types";
 import { useStore } from "../store";
@@ -465,6 +466,36 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const onFs = () => setFullscreen(!!document.fullscreenElement);
     document.addEventListener("fullscreenchange", onFs);
     return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+
+  /* 退到后台即暂停音视频：页面隐藏（移动端切后台 / 锁屏）或窗口失焦（桌面最小化）时暂停，
+     回到前台按进入前的播放状态恢复，避免后台继续出声；用户手动暂停过的不恢复 */
+  const wasPlayingBeforeHiddenRef = useRef(false);
+  const pauseWhenHidden = () => {
+    const v = videoRef.current?.el();
+    if (!v || v.paused || v.ended) return;
+    wasPlayingBeforeHiddenRef.current = true;
+    videoRef.current?.pause();
+  };
+  const resumeWhenVisible = () => {
+    if (!wasPlayingBeforeHiddenRef.current) return;
+    wasPlayingBeforeHiddenRef.current = false;
+    videoRef.current?.play();
+  };
+  useEffect(() => {
+    const onVisibility = () => { document.hidden ? pauseWhenHidden() : resumeWhenVisible(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    // Tauri 窗口 blur/focus：桌面最小化同样触发（移动端以 visibilitychange 为准）
+    let offBlur: (() => void) | undefined;
+    let offFocus: (() => void) | undefined;
+    listen("tauri://blur", pauseWhenHidden).then((u) => { offBlur = u; }).catch(() => { /* 非 Tauri 宿主忽略 */ });
+    listen("tauri://focused", resumeWhenVisible).then((u) => { offFocus = u; }).catch(() => { /* 非 Tauri 宿主忽略 */ });
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      offBlur?.();
+      offFocus?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const toggleFull = () => {
