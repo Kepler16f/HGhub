@@ -327,7 +327,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     el.scrollTo({ top: next * el.clientHeight, behavior: "smooth" });
   }, [index, videoIds.length]);
 
-  /** 移动端上下滑：优先切换当前剧的下一集/上一集；当前剧没有相邻集数时才切换作品 */
+  /** 移动端上下滑：上滑切下一集、下滑切上一集；当前剧没有相邻集数时才切换作品 */
   const switchEp = useCallback((delta: number) => {
     const list = detail?.episodes || [];
     const idx = list.findIndex((e) => e.ep_num === curEp);
@@ -615,11 +615,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       setScrub({ pct: (target / total) * 100, target });
     }
 
-    /* 移动端 context 模式（搜索/榜单/分类点进来的播放页）：下滑切下一集、上滑切上一集；
-       当前剧没有相邻集数时才滑到上一部/下一部作品；一次手势只触发一次 */
+    /* 移动端 context 模式（搜索/榜单/分类点进来的播放页）：上滑切下一集、下滑切上一集
+       （与短视频流一致：内容向上滑出、下一个进入）；当前剧没有相邻集数时才滑到上一部/下一部作品；
+       一次手势只触发一次 */
     if (g.mode === "pan" && mode === "context" && !isDesktop && !g.epSwiped) {
-      if (dy > 64) { g.epSwiped = true; switchEp(1); }
-      else if (dy < -64) { g.epSwiped = true; switchEp(-1); }
+      if (dy < -64) { g.epSwiped = true; switchEp(1); }
+      else if (dy > 64) { g.epSwiped = true; switchEp(-1); }
     }
   };
 

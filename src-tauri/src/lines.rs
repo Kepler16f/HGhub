@@ -217,10 +217,12 @@ async fn probe_one(url: String) -> Value {
     }
 }
 
-/// 真实加载测速：走 `public` 快速 JSON 通道拉一次真实接口（`/api/videos` 一页），
-/// 用返回体长度 ÷ 耗时估算吞吐（KB/s，即 字节/毫秒）。
-/// 只认业务 JSON（带 `status` 字段）；拿不到有效载荷时返回 None，排序时退化为只看延迟。
+/// 真实加载测速：拉一次真实封面图（数百 KB 的媒体载荷），用「字节 / 毫秒」估算吞吐（KB/s）。
+///
+/// 为什么不用小 JSON 接口：接口响应只有几百字节，吞吐被握手/RTT 主导，
+/// 算出来恒为 1KB/s 量级，既反映不了带宽也没有区分度；封面图下载才是真实的拉流能力。
 async fn measure_kbps(base: &str) -> Option<u64> {
+    // 1. 取一条真实视频卡片的封面地址（public 快速 JSON 通道）
     let packet = json!({
         "method": "GET",
         "path": "/api/videos?page=1&size=1",
@@ -229,18 +231,36 @@ async fn measure_kbps(base: &str) -> Option<u64> {
     });
     let url = format!("{base}/api/public/request");
     let referer = format!("{base}/");
-    let started = Instant::now();
     let resp = crate::net::post_json_raw(&url, Duration::from_secs(6), &packet, &[("X-HG-Public-JSON", "1")], &referer).await.ok()?;
-    let text = resp.text;
-    let valid = serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|v| v.get("status").and_then(Value::as_i64))
-        .is_some();
-    if !valid || text.is_empty() {
+    let data: Value = serde_json::from_str(&resp.text).ok()?;
+    let mut cover = data
+        .get("data")?
+        .get("items")?
+        .get(0)?
+        .get("cover")?
+        .as_str()?
+        .to_string();
+    if cover.is_empty() {
         return None;
     }
+    // 相对地址补全 origin
+    if !(cover.starts_with("http://") || cover.starts_with("https://")) {
+        cover = format!("{base}{cover}");
+    }
+
+    // 2. 直连拉封面：一次请求计时，吞吐 = 字节数 / 毫秒数（1 B/ms = 1 KB/s）
+    let started = Instant::now();
+    let resp = crate::net::get(&cover, Duration::from_secs(8), None, Some(&referer)).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
     let elapsed = started.elapsed().as_millis().max(1) as u64;
-    Some(text.len() as u64 / elapsed)
+    // 载荷太小（<2KB）时吞吐仍被 RTT 主导，测不出有效带宽，直接放弃该指标
+    if bytes.len() < 2048 {
+        return None;
+    }
+    Some(bytes.len() as u64 / elapsed)
 }
 
 async fn get_text(url: &str) -> Result<String, String> {
