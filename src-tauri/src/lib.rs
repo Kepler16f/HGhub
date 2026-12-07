@@ -44,8 +44,23 @@ fn allowed_frontend_origin(origin: &str) -> bool {
         })
 }
 
+/// reqwest 0.13（tauri-plugin-updater 传递依赖）以 `rustls-no-provider` 构建 Client：
+/// 进程内必须先安装一次加密 provider，否则首次构建 Client 即 panic（启动闪退的根因）。
+/// 用 OnceLock 保证幂等：多个调用点 / 多次启动只安装一次。
+fn install_rustls_provider() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if ONCE.set(()).is_err() {
+        return;
+    }
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("安装 rustls ring 加密 provider 失败");
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 必须在任何 Client 构建（含插件内部）之前完成安装
+    install_rustls_provider();
     tauri::Builder::default()
         .plugin(
             tauri_plugin_opener::Builder::new()

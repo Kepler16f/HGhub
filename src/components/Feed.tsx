@@ -122,6 +122,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const gesture = useRef<{
     x: number; y: number; startX: number; startY: number; t: number; timer: number | null;
     mode: "idle" | "hold" | "scrub" | "pan"; base: number; width: number; playing: boolean;
+    /** 本次手势是否已触发过上下滑切集（一次手势只切一次，避免连续误切） */
+    epSwiped?: boolean;
   } | null>(null);
 
   const curId = videoIds[index];
@@ -324,6 +326,19 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const next = Math.max(0, Math.min(videoIds.length - 1, index + delta));
     el.scrollTo({ top: next * el.clientHeight, behavior: "smooth" });
   }, [index, videoIds.length]);
+
+  /** 移动端上下滑：优先切换当前剧的下一集/上一集；当前剧没有相邻集数时才切换作品 */
+  const switchEp = useCallback((delta: number) => {
+    const list = detail?.episodes || [];
+    const idx = list.findIndex((e) => e.ep_num === curEp);
+    const target = idx >= 0 ? list[idx + delta] : undefined;
+    if (target) {
+      setEpMap((m) => ({ ...m, [curId]: target.ep_num }));
+      toast(`第 ${target.ep_num} 集`, "info");
+      return;
+    }
+    go(delta);
+  }, [detail, curEp, curId, go, toast]);
 
   /* 初始定位 */
   useEffect(() => {
@@ -540,6 +555,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       t: Date.now(), base: time, width: span,
       playing: videoRef.current?.el()?.paused === false,
       mode: "idle" as "idle" | "hold" | "scrub" | "pan",
+      epSwiped: false,
       timer: window.setTimeout(() => {
         const cur = gesture.current;
         if (!cur || cur.mode !== "idle" || pinchRef.current) return;
@@ -597,6 +613,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       const target = Math.max(0, Math.min(total - 0.2, g.base + (dx / g.width) * total));
       scrubTarget.current = target;
       setScrub({ pct: (target / total) * 100, target });
+    }
+
+    /* 移动端 context 模式（搜索/榜单/分类点进来的播放页）：下滑切下一集、上滑切上一集；
+       当前剧没有相邻集数时才滑到上一部/下一部作品；一次手势只触发一次 */
+    if (g.mode === "pan" && mode === "context" && !isDesktop && !g.epSwiped) {
+      if (dy > 64) { g.epSwiped = true; switchEp(1); }
+      else if (dy < -64) { g.epSwiped = true; switchEp(-1); }
     }
   };
 
@@ -804,7 +827,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                 <div className={rotated ? "fs-landscape" : (!isDesktop && fs ? "fs-immersive" : "absolute inset-0")}>
                   <div
                     className="absolute inset-0 overflow-hidden"
-                    style={{ touchAction: fs || zoom.scale > 1.05 ? "none" : "pan-y" }}
+                    style={{ touchAction: fs || zoom.scale > 1.05 || (mode === "context" && !isDesktop) ? "none" : "pan-y" }}
                     onTouchStart={onTouchStart}
                     onTouchMove={onTouchMove}
                     onTouchEnd={onTouchEnd}

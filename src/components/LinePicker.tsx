@@ -23,7 +23,10 @@ function Row({ item, current, probe, busy, disabled, onPick, onProbe }: {
       <span
         title={probe ? (probe.error || (probe.status ? `HTTP ${probe.status}` : "")) : ""}
         className={`text-[10.5px] tabular-nums shrink-0 ${probe ? (probe.ok ? "text-mint" : "text-danger") : "text-dim"}`}>
-        {busy ? "…" : probe ? (probe.ok ? `${probe.ms}ms` : probe.status ? `HTTP ${probe.status}` : "失败") : "—"}
+        {busy ? "…" : probe ? (probe.ok
+          ? `${probe.ms}ms${probe.kbps ? ` · ${probe.kbps}KB/s` : ""}`
+          : probe.status ? `HTTP ${probe.status}` : "失败")
+          : "—"}
       </span>
       <button onClick={() => onProbe(item.url)} disabled={busy || disabled}
         className="shrink-0 h-7 px-2.5 rounded-(--r-sm) bg-s4 text-[11px] text-on/80 pressable disabled:opacity-50">检测</button>
@@ -78,6 +81,17 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         for (const r of res) next[r.url] = r;
         return next;
       });
+      /* 镜像「全部检测」完成后按综合表现重排：握手延迟 + 低速惩罚（1500/kbps），
+         避免「延迟低但实际拉流能力差」的线路占前排；未通过 / 未检测的沉底 */
+      if (key === "mirrors") {
+        const score = (it: LineItem) => {
+          const r = res.find((x) => x.url === it.url);
+          if (!r || !r.ok) return Number.POSITIVE_INFINITY;
+          const kbps = r.kbps || 0;
+          return r.ms + (kbps > 0 ? 1500 / kbps : 0);
+        };
+        setMirrors((m) => (m ? [...m].sort((a, b) => score(a) - score(b)) : m));
+      }
     } catch (e) {
       toast((e as Error).message || "检测失败", "info");
     } finally {
@@ -137,6 +151,10 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         <div className="flex items-center gap-2 px-1 mt-4 mb-1.5">
           <span className="text-[10.5px] font-semibold text-dim tracking-wide">镜像线路</span>
           <span className="text-[10px] text-dim">一般可直连 · 仅游客浏览</span>
+          <button onClick={() => probe(mirrors || [], "mirrors")} disabled={busyAll || !mirrors?.length}
+            className="inline-flex items-center gap-1 text-[10.5px] text-primary pressable disabled:opacity-50">
+            {probing === "mirrors" ? "检测中…" : `全部检测${mirrors?.length ? `（${mirrors.length}）` : ""}`}
+          </button>
           <button onClick={() => { void readMirrors(); }} disabled={loadingMirrors}
             className="ml-auto inline-flex items-center gap-1 text-[10.5px] text-primary pressable disabled:opacity-50">
             <IRefresh size={12} />{loadingMirrors ? "获取中…" : "刷新"}
@@ -158,14 +176,6 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
               busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
           ))}
         </div>
-        {!loadingMirrors && !!mirrors?.length && (
-          <div className="flex justify-end px-1 mt-2">
-            <button onClick={() => probe(mirrors, "mirrors")} disabled={busyAll}
-              className="text-[10.5px] text-primary pressable disabled:opacity-50">
-              {probing === "mirrors" ? "检测中…" : `全部检测（${mirrors.length}）`}
-            </button>
-          </div>
-        )}
 
         <div className="text-[10px] text-dim leading-relaxed px-1 mt-4">
           切换后立即生效，请求链路与数据模型不变。不做自动检测 / 自动切换，只有点「检测」时才探测一次。

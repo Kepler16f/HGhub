@@ -206,13 +206,41 @@ pub async fn probe(urls: Vec<String>) -> Value {
 async fn probe_one(url: String) -> Value {
     let base = url.trim_end_matches('/');
     let started = Instant::now();
-    match probe_api(base).await {
-        Ok(ms) => json!({ "url": url, "ok": true, "status": 200, "ms": ms }),
+    // 握手（延迟）与真实接口测速（吞吐）互不依赖，并行执行，缩短整批探测耗时
+    let (latency, kbps) = tokio::join!(probe_api(base), measure_kbps(base));
+    match latency {
+        Ok(ms) => json!({ "url": url, "ok": true, "status": 200, "ms": ms, "kbps": kbps }),
         Err((status, e)) => {
             let ms = started.elapsed().as_millis() as u64;
             json!({ "url": url, "ok": false, "status": status, "ms": ms, "error": e })
         }
     }
+}
+
+/// 真实加载测速：走 `public` 快速 JSON 通道拉一次真实接口（`/api/videos` 一页），
+/// 用返回体长度 ÷ 耗时估算吞吐（KB/s，即 字节/毫秒）。
+/// 只认业务 JSON（带 `status` 字段）；拿不到有效载荷时返回 None，排序时退化为只看延迟。
+async fn measure_kbps(base: &str) -> Option<u64> {
+    let packet = json!({
+        "method": "GET",
+        "path": "/api/videos?page=1&size=1",
+        "body": "",
+        "content_type": "",
+    });
+    let url = format!("{base}/api/public/request");
+    let referer = format!("{base}/");
+    let started = Instant::now();
+    let resp = crate::net::post_json_raw(&url, Duration::from_secs(6), &packet, &[("X-HG-Public-JSON", "1")], &referer).await.ok()?;
+    let text = resp.text;
+    let valid = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("status").and_then(Value::as_i64))
+        .is_some();
+    if !valid || text.is_empty() {
+        return None;
+    }
+    let elapsed = started.elapsed().as_millis().max(1) as u64;
+    Some(text.len() as u64 / elapsed)
 }
 
 async fn get_text(url: &str) -> Result<String, String> {
