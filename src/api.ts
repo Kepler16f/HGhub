@@ -115,6 +115,13 @@ export const api = {
   /* 更新检查：对比 GitHub Release 的 tag */
   checkUpdate: () => call<UpdateInfo>("check_update"),
   openUrl: (url: string) => call<void>("open_url", { url }),
+
+  /* 下载：播放列表（单部剧全部集数） */
+  downloadDirGet: () => call<{ dir: string; default: string }>("download_dir_get"),
+  downloadDirSet: (dir: string) => call<string>("download_dir_set", { dir }),
+  downloadSeries: (videoId: number, title: string, episodes: number[]) =>
+    call<void>("download_series", { videoId, title, episodes }),
+  downloadCancel: () => call<void>("download_cancel"),
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */

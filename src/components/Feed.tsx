@@ -10,8 +10,9 @@ import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
 import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
+import { startDownload, cancelDownload, useDownloadState, resetDownload } from "../downloadStore";
 import {
-  IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
+  IBack, IBoltF, IDownload, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
 } from "../icons";
 
@@ -103,6 +104,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   }, [paused]);
   const [fullscreen, setFullscreen] = useState(false);
   const [heartBurst, setHeartBurst] = useState(0);
+  const dl = useDownloadState();
   /* —— 移动端手势 & 竖屏横片缩放 —— */
   const [holdSpeed, setHoldSpeed] = useState(false);
   const [speedLock, setSpeedLock] = useState(false);
@@ -1170,6 +1172,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       <IList size={26} className="text-white tsh" />
                       <span className="text-[10.5px] text-white/90">选集</span>
                     </button>
+
+                    {kind === "video" && !dl.active && (
+                      <button onClick={() => startDownload(curId, meta.title).then(() => toast(`已开始下载「${meta.title}」`, "ok")).catch((e) => toast((e as Error).message || "下载失败", "info"))} className="flex flex-col items-center gap-1 pressable">
+                        <IDownload size={24} className="text-white tsh" />
+                        <span className="text-[10.5px] text-white/90">下载</span>
+                      </button>
+                    )}
                   </>
                 )}
 
@@ -1275,7 +1284,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         <div className={`desktop-dock-panel ${panel ? "is-open" : ""}`}>
           <div className="desktop-dock-inner">
             {panel === "episodes" ? (
-              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} />
+              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} title={meta.title} />
             ) : panel === "comments" ? (
               <CommentsPanel videoId={curId} ep={curEp} total={meta.comment} kind={kind} onClose={() => setPanel(null)} />
             ) : null}
@@ -1379,6 +1388,26 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         </div>
       )}
       {controlsLocked && <PlaybackLock active={active} onUnlock={() => { setControlsLocked(false); wake(); }} />}
+
+      {/* 下载进度浮层 */}
+      {dl.active && (
+        <div className="absolute left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 hg-chip-strong elev-2"
+          style={{ bottom: "calc(var(--sab, 0px + 80px)" }}>
+          <span className="w-4 h-4 spinner" />
+          <span className="text-[11px] font-semibold tabular-nums whitespace-nowrap">
+            下载中 第{dl.ep}集 / 共{dl.epTotal}集
+          </span>
+          {dl.segmentTotal > 0 && <span className="text-[10px] text-mut tabular-nums">分片 {dl.segment}/{dl.segmentTotal}</span>}
+          <button onClick={() => cancelDownload()} className="text-[11px] text-danger pressable ml-1">取消</button>
+        </div>
+      )}
+      {dl.status === "all_done" && (
+        <div className="absolute left-1/2 -translate-x-1/2 z-50 hg-chip-strong elev-2 flex items-center gap-2"
+          style={{ bottom: "calc(var(--sab, 0px) + 80px)" }}>
+          <span className="text-[11px] font-semibold">下载完成</span>
+          <button onClick={() => { resetDownload(); }} className="text-[11px] text-primary pressable">知道了</button>
+        </div>
+      )}
     </div>
   );
 }

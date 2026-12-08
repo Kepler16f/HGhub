@@ -4,15 +4,19 @@ import { handleArticleClick, sanitizeHtml } from "../html";
 import type { Comment, CommentPage, Episode } from "../types";
 import { useStore } from "../store";
 import { Avatar, Empty } from "./ui";
-import { IClose, IHeart, ISendF } from "../icons";
+import { startDownload, useDownloadState } from "../downloadStore";
+import { IClose, IHeart, IDownload, ISendF } from "../icons";
 
 /* ================= 选集 ================= */
-export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false }: {
+export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false, title = "" }: {
   videoId: number; episodes: Episode[]; current: number; onPick: (ep: number) => void; onClose: () => void;
   /** 嵌在双栏抽屉里时，隐藏自带的标题栏与底注 */
   bare?: boolean;
+  title?: string;
 }) {
   const [asc, setAsc] = useState(true);
+  const dl = useDownloadState();
+  const { toast } = useStore();
   const list = asc ? episodes : [...episodes].reverse();
   return (
     <div className="flex flex-col h-full">
@@ -20,12 +24,22 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
         <div className="shrink-0 flex items-center gap-2 px-4 pb-2">
           <span className="text-[10.5px] text-mut">共 {episodes.length} 集</span>
           <button onClick={() => setAsc((v) => !v)} className="ml-auto text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
+          {!dl.active && title && (
+            <button onClick={() => startDownload(videoId, title).then(() => toast(`已开始下载「${title}」`, "ok")).catch((e) => toast((e as Error).message || "下载失败", "info"))} className="flex items-center gap-1 text-[11px] text-primary pressable">
+              <IDownload size={13} /> 下载本剧
+            </button>
+          )}
         </div>
       ) : (
         <div className="shrink-0 flex items-center gap-2 px-4 h-12">
           <span className="text-[13.5px] font-bold text-on">选集</span>
           <span className="text-[10.5px] text-mut">共 {episodes.length} 集</span>
           <button onClick={() => setAsc((v) => !v)} className="ml-auto text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
+          {!dl.active && title && (
+            <button onClick={() => startDownload(videoId, title).then(() => toast(`已开始下载「${title}」`, "ok")).catch((e) => toast((e as Error).message || "下载失败", "info"))} className="flex items-center gap-1 text-[11px] text-primary pressable">
+              <IDownload size={13} /> 下载本剧
+            </button>
+          )}
           <button onClick={onClose} aria-label="关闭" className="w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-mut pressable">
             <IClose size={13} />
           </button>

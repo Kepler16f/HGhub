@@ -5,7 +5,7 @@ import { Modal, Toggle } from "../components/ui";
 import LinePicker from "../components/LinePicker";
 import { checkForUpdate, openUpdateDialog, setAutoDownload, useUpdateState } from "../updateStore";
 import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, usePlaybackLog } from "../playbackDiagnostics";
-import { IBack, IBoltF, IBroom, IChevR, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, ISettings, ISun, IVolMute } from "../icons";
+import { IBack, IBoltF, IBroom, IChevR, IHeart, IInfo, ILink, ILockF, IDownload, IMoon, IRefresh, ISettings, ISun, IVolMute } from "../icons";
 
 /* 独立设置页：线路 / 外观 / 播放 / 本地数据 / 清理缓存 / 网络诊断 / 关于
    入口：Windows 侧栏「设置」、Android「我的」右上角齿轮 */
@@ -19,12 +19,16 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const ups = useUpdateState();
   const playbackLog = usePlaybackLog();
   const [copyingLog, setCopyingLog] = useState(false);
+  const [dlDir, setDlDir] = useState("");
 
   const readLine = () => {
     api.lineState().then((s) => setLineBase(s.base)).catch(() => {});
   };
   useEffect(readLine, []);
   useEffect(() => { void initPlaybackLog(); }, []);
+  useEffect(() => {
+    api.downloadDirGet().then((r: { dir: string }) => setDlDir(r.dir)).catch(() => {});
+  }, []);
 
   const updateStatus = () => {
     switch (ups.phase) {
@@ -107,6 +111,40 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
               </div>
               <IChevR size={15} className="text-mut" />
             </button>
+          </Section>
+
+          <Section title="下载">
+            <button onClick={async () => {
+              try {
+                const { open } = await import("@tauri-apps/plugin-dialog");
+                const selected = await open({ directory: true, multiple: false, title: "选择下载保存目录" });
+                if (selected && typeof selected === "string") {
+                  await api.downloadDirSet(selected);
+                  setDlDir(selected);
+                  toast("下载目录已更新", "ok");
+                }
+              } catch (e) {
+                toast((e as Error).message || "选择目录失败", "info");
+              }
+            }} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IDownload size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[12.5px] text-on">下载保存目录</div>
+                <div className="text-[10.5px] text-mut truncate">{dlDir || "未设置（使用默认目录）"}</div>
+              </div>
+              <IChevR size={15} className="text-mut" />
+            </button>
+            <div className="flex items-center gap-3 px-3.5 py-3">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IInfo size={16} /></span>
+              <div className="flex-1">
+                <div className="text-[12.5px] text-on">下载说明</div>
+                <div className="text-[10.5px] text-mut">
+                  {platform === "android"
+                    ? "安卓端保存到外置存储 /storage/emulated/0/HGhub/剧名/，需在系统设置中授予「所有文件访问」权限"
+                    : "在播放页点「下载」即可下载整部剧，按剧名建文件夹，每集保存为单个 MP4"}
+                </div>
+              </div>
+            </div>
           </Section>
 
           <Section title="网络">

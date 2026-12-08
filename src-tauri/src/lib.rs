@@ -1,4 +1,5 @@
 mod api;
+mod download;
 mod edge_crypto;
 mod lines;
 mod logging;
@@ -10,7 +11,7 @@ mod network_policy;
 mod playback_log;
 mod session;
 
-use api::Api;
+pub use api::Api;
 use tauri::Manager;
 
 fn allowed_dev_host(host: &str) -> bool {
@@ -69,6 +70,7 @@ pub fn run() {
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(Api::new())
         .setup(|app| {
             if let Ok(dir) = app.path().app_data_dir() {
@@ -185,6 +187,10 @@ pub fn run() {
             api::api_like,
             api::api_collect,
             api::api_follow,
+            download::download_dir_get,
+            download::download_dir_set,
+            download::download_series,
+            download::download_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
