@@ -498,9 +498,9 @@ fn has_play_url(info: &Value) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-#[tauri::command]
-pub async fn api_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, String> {
-    // 优先走新接口；失败或没有可用地址时再退回旧接口，两者都不行就返回新接口的结果/错误。
+/// 取某一集的播放信息：优先新接口，失败或没有可用地址时回退旧接口。
+/// 播放与下载共用，保证两边拿到同一份可用地址（新接口只返回 `streams`）。
+pub(crate) async fn play_info(state: &Api, id: i64, ep: u32) -> Result<Value, String> {
     let primary = state
         .post(&format!("/api/videos/{id}/episodes/{ep}/playback"), Some(json!({})))
         .await
@@ -527,6 +527,11 @@ pub async fn api_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, 
         }
         Err(_) => primary,
     }
+}
+
+#[tauri::command]
+pub async fn api_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, String> {
+    play_info(&state, id, ep).await
 }
 
 /* ───────────────────────── 评论 / 互动 ───────────────────────── */

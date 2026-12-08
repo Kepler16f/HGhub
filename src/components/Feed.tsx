@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { api, cover, fmt, fmtTime, isMobile } from "../api";
+import { api, cover, fmt, fmtTime, isAndroid, isMobile } from "../api";
 import type { Detail, Episode, Post, VideoCard } from "../types";
 import { useStore } from "../store";
-import { Avatar, Img, Sheet } from "./ui";
+import { Avatar, Img, Modal, Sheet } from "./ui";
 import VideoSurface, { type VideoHandle } from "./VideoSurface";
 import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
-import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
+import { ArticlePanel, CommentsPanel, DownloadPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
-import { startDownload, cancelDownload, useDownloadState, resetDownload } from "../downloadStore";
+import { loadDownloadInfo, startDownload, cancelDownload, useDownloadState, resetDownload } from "../downloadStore";
 import {
   IBack, IBoltF, IDownload, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
@@ -57,6 +57,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   /* 取播放地址失败后手动重试：递增即重新触发拉取 */
   const [playTry, setPlayTry] = useState(0);
   const [panel, setPanel] = useState<"episodes" | "comments" | "article" | "detail" | null>(null);
+  /* 下载选集面板：全部集数 + 已下载集数（null 表示未打开） */
+  const [dlPicker, setDlPicker] = useState<{ episodes: number[]; done: number[] } | null>(null);
+  /* 权限申请跳转系统设置后，返回应用时自动续接下载 */
+  const pendingDownloadRef = useRef(false);
   const [descOpen, setDescOpen] = useState(false);
   /* 续播：拿到时长后再 seek 一次（只对进入时那一条生效） */
   const resumeRef = useRef<{ key: string; t: number } | null>(
@@ -200,6 +204,61 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const shareLink = () => {
     const u = kind === "post" ? (posts[curId]?.video_url || meta.title) : `https://huangguoai.com/video/${curId}/`;
     navigator.clipboard?.writeText(u).then(() => toast("链接已复制", "ok")).catch(() => {});
+  };
+
+  /* 点击下载：安卓端先检查/申请存储权限，再拉起下载选集面板（默认全选、已下载置灰） */
+  const openDownloadPicker = async () => {
+    const title = meta.title;
+    if (!title) { toast("标题加载中，请稍后再试", "info"); return; }
+    try {
+      if (isAndroid) {
+        const granted = await api.downloadPermissionCheck();
+        if (!granted) {
+          // Android 11+ 跳系统「所有文件访问」设置页；旧版本弹运行时权限
+          pendingDownloadRef.current = true;
+          await api.downloadPermissionRequest();
+          toast("请在系统设置中开启「所有文件访问」权限，授权返回后会自动继续", "info");
+          return;
+        }
+      }
+      const info = await loadDownloadInfo(curId, title);
+      if (!info.episodes.length) { toast("该剧暂无集数", "info"); return; }
+      setDlPicker(info);
+    } catch (e) {
+      toast((e as Error).message || "获取剧集失败", "info");
+    }
+  };
+
+  /* 从系统设置授权返回应用后，自动续接上次被权限打断的下载操作 */
+  useEffect(() => {
+    if (!isAndroid) return undefined;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible" || !pendingDownloadRef.current) return;
+      pendingDownloadRef.current = false;
+      void (async () => {
+        try {
+          if (!(await api.downloadPermissionCheck())) return;
+          const title = meta.title;
+          if (!title) return;
+          const info = await loadDownloadInfo(curId, title);
+          if (info.episodes.length) setDlPicker(info);
+        } catch {
+          // 静默失败：用户可再次点击下载重试
+        }
+      })();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [curId, meta.title]);
+
+  /* 下载面板确认：只提交选中的集数（已下载集数不会出现在可选列表） */
+  const confirmDownload = (eps: number[]) => {
+    const title = meta.title;
+    setDlPicker(null);
+    if (!eps.length) return;
+    startDownload(curId, title, eps)
+      .then(() => toast(`已开始下载「${title}」`, "ok"))
+      .catch((e) => toast((e as Error).message || "下载失败", "info"));
   };
 
   /* 倍速：长按 / 锁定 → 2.0x，否则用基准倍速 */
@@ -487,18 +546,21 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   useEffect(() => {
     const onVisibility = () => { document.hidden ? pauseWhenHidden() : resumeWhenVisible(); };
     document.addEventListener("visibilitychange", onVisibility);
-    // Tauri 窗口 blur/focus：桌面最小化同样触发（移动端以 visibilitychange 为准）
+    // 桌面端窗口失焦/最小化时暂停；移动端下拉通知栏也会触发窗口 blur，
+    // 但此时应用仍在前台，不能暂停，移动端只以 visibilitychange 为准。
     let offBlur: (() => void) | undefined;
     let offFocus: (() => void) | undefined;
-    listen("tauri://blur", pauseWhenHidden).then((u) => { offBlur = u; }).catch(() => { /* 非 Tauri 宿主忽略 */ });
-    listen("tauri://focused", resumeWhenVisible).then((u) => { offFocus = u; }).catch(() => { /* 非 Tauri 宿主忽略 */ });
+    if (isDesktop) {
+      listen("tauri://blur", pauseWhenHidden).then((u) => { offBlur = u; }).catch(() => { /* 非 Tauri 宿主忽略 */ });
+      listen("tauri://focused", resumeWhenVisible).then((u) => { offFocus = u; }).catch(() => { /* 非 Tauri 宿主忽略 */ });
+    }
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
       offBlur?.();
       offFocus?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isDesktop]);
 
   const toggleFull = () => {
     const el = boxRef.current?.parentElement;
@@ -1112,7 +1174,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                 )
               ) : null}
 
-              {/* 右侧操作栏（移动端）：收藏 / 评论 / 全屏 / 分享
+              {/* 右侧操作栏（移动端）：收藏 / 评论 / 下载 / 全屏 / 分享
                   颜色写死不跟主题走：浅色主题下这些字必须仍是白色 */}
               {!fs && !clean && !isDesktop && (
                 <div className="absolute right-3 z-20 flex flex-col items-center gap-[16px]"
@@ -1125,6 +1187,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     <ICommentF size={26} className="hg-ink hg-ov-shadow" />
                     <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">评论</span>
                   </button>
+                  {/* 下载入口：移动端与桌面端保持一致，正在下载时隐藏避免重复触发 */}
+                  {kind === "video" && !dl.active && (
+                    <button onClick={openDownloadPicker} className="flex flex-col items-center gap-1 pressable" aria-label="下载">
+                      <IDownload size={24} className="hg-ink hg-ov-shadow" />
+                      <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">下载</span>
+                    </button>
+                  )}
                   <button onClick={enterFs} className="flex flex-col items-center gap-1 pressable" aria-label="全屏">
                     <IExpand size={26} className="hg-ink hg-ov-shadow" />
                     <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">全屏</span>
@@ -1174,7 +1243,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     </button>
 
                     {kind === "video" && !dl.active && (
-                      <button onClick={() => startDownload(curId, meta.title).then(() => toast(`已开始下载「${meta.title}」`, "ok")).catch((e) => toast((e as Error).message || "下载失败", "info"))} className="flex flex-col items-center gap-1 pressable">
+                      <button onClick={openDownloadPicker} className="flex flex-col items-center gap-1 pressable">
                         <IDownload size={24} className="text-white tsh" />
                         <span className="text-[10.5px] text-white/90">下载</span>
                       </button>
@@ -1284,7 +1353,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         <div className={`desktop-dock-panel ${panel ? "is-open" : ""}`}>
           <div className="desktop-dock-inner">
             {panel === "episodes" ? (
-              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} title={meta.title} />
+              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} title={meta.title} onDownload={openDownloadPicker} />
             ) : panel === "comments" ? (
               <CommentsPanel videoId={curId} ep={curEp} total={meta.comment} kind={kind} onClose={() => setPanel(null)} />
             ) : null}
@@ -1325,7 +1394,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
               <div className="flex-1 min-h-0">
                 {panel === "episodes" ? (
-                  <EpisodesPanel bare videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} />
+                  <EpisodesPanel bare videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} title={meta.title} onDownload={openDownloadPicker} />
                 ) : (
                   <div className="h-full scroll-y px-4 pb-5">
                     {/* 封面 / 标题 / 评分 / 数据 */}
@@ -1407,6 +1476,27 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           <span className="text-[11px] font-semibold">下载完成</span>
           <button onClick={() => { resetDownload(); }} className="text-[11px] text-primary pressable">知道了</button>
         </div>
+      )}
+
+      {/* 下载选集：桌面居中弹窗 / 移动端底部弹层；默认全选未下载集数 */}
+      {isDesktop ? (
+        <Modal open={!!dlPicker} onClose={() => setDlPicker(null)} width={400}>
+          {dlPicker && (
+            <div className="flex flex-col" style={{ height: 420 }}>
+              <DownloadPanel title={meta.title} episodes={dlPicker.episodes} done={dlPicker.done}
+                onClose={() => setDlPicker(null)} onConfirm={confirmDownload} />
+            </div>
+          )}
+        </Modal>
+      ) : (
+        <Sheet open={!!dlPicker} onClose={() => setDlPicker(null)}>
+          {dlPicker && (
+            <div className="flex flex-col" style={{ height: "68vh" }}>
+              <DownloadPanel title={meta.title} episodes={dlPicker.episodes} done={dlPicker.done}
+                onClose={() => setDlPicker(null)} onConfirm={confirmDownload} />
+            </div>
+          )}
+        </Sheet>
       )}
     </div>
   );

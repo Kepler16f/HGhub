@@ -81,13 +81,26 @@ export async function initDownloadListener() {
   });
 }
 
-/** 发起下载：拉详情 → 取集数列表 → 调用 Rust 侧 download_series。 */
-export async function startDownload(videoId: number, title: string): Promise<void> {
-  // 拉详情拿集数列表
-  const detail = await api.video(videoId);
+/** 拉取下载面板所需数据：全部集数 + 已下载集数。 */
+export async function loadDownloadInfo(videoId: number, title: string): Promise<{ episodes: number[]; done: number[] }> {
+  const [detail, done] = await Promise.all([
+    api.video(videoId),
+    api.downloadDoneEpisodes(title),
+  ]);
   const episodes = (detail.episodes || []).map((e) => e.ep_num);
-  if (!episodes.length) throw new Error("该剧暂无集数");
-  await api.downloadSeries(videoId, title, episodes);
+  return { episodes, done: episodes.length ? done.filter((ep) => episodes.includes(ep)) : done };
+}
+
+/** 发起下载：episodes 为下载面板里选中的集数；不传时回退为整部剧。 */
+export async function startDownload(videoId: number, title: string, episodes?: number[]): Promise<void> {
+  let list = episodes ?? [];
+  if (!list.length) {
+    // 兼容未传集数的旧调用：先拉详情拿全部集数
+    const detail = await api.video(videoId);
+    list = (detail.episodes || []).map((e) => e.ep_num);
+  }
+  if (!list.length) throw new Error("该剧暂无集数");
+  await api.downloadSeries(videoId, title, list);
 }
 
 export async function cancelDownload() {

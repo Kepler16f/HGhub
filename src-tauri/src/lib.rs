@@ -71,6 +71,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_android_storage::init())
         .manage(Api::new())
         .setup(|app| {
             if let Ok(dir) = app.path().app_data_dir() {
@@ -189,6 +190,9 @@ pub fn run() {
             api::api_follow,
             download::download_dir_get,
             download::download_dir_set,
+            download::download_done_episodes,
+            download::download_permission_check,
+            download::download_permission_request,
             download::download_series,
             download::download_cancel,
         ])

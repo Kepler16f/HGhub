@@ -8,16 +8,23 @@ import { startDownload, useDownloadState } from "../downloadStore";
 import { IClose, IHeart, IDownload, ISendF } from "../icons";
 
 /* ================= 选集 ================= */
-export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false, title = "" }: {
+export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false, title = "", onDownload }: {
   videoId: number; episodes: Episode[]; current: number; onPick: (ep: number) => void; onClose: () => void;
   /** 嵌在双栏抽屉里时，隐藏自带的标题栏与底注 */
   bare?: boolean;
   title?: string;
+  /** 由父组件打开下载选集面板；未传时回退为直接下载整部剧 */
+  onDownload?: () => void;
 }) {
   const [asc, setAsc] = useState(true);
   const dl = useDownloadState();
   const { toast } = useStore();
   const list = asc ? episodes : [...episodes].reverse();
+  /* 下载入口：优先交给父组件（可选择集数），否则保持旧行为整部下载 */
+  const download = () => {
+    if (onDownload) { onDownload(); return; }
+    startDownload(videoId, title).then(() => toast(`已开始下载「${title}」`, "ok")).catch((e) => toast((e as Error).message || "下载失败", "info"));
+  };
   return (
     <div className="flex flex-col h-full">
       {bare ? (
@@ -25,7 +32,7 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
           <span className="text-[10.5px] text-mut">共 {episodes.length} 集</span>
           <button onClick={() => setAsc((v) => !v)} className="ml-auto text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
           {!dl.active && title && (
-            <button onClick={() => startDownload(videoId, title).then(() => toast(`已开始下载「${title}」`, "ok")).catch((e) => toast((e as Error).message || "下载失败", "info"))} className="flex items-center gap-1 text-[11px] text-primary pressable">
+            <button onClick={download} className="flex items-center gap-1 text-[11px] text-primary pressable">
               <IDownload size={13} /> 下载本剧
             </button>
           )}
@@ -36,7 +43,7 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
           <span className="text-[10.5px] text-mut">共 {episodes.length} 集</span>
           <button onClick={() => setAsc((v) => !v)} className="ml-auto text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
           {!dl.active && title && (
-            <button onClick={() => startDownload(videoId, title).then(() => toast(`已开始下载「${title}」`, "ok")).catch((e) => toast((e as Error).message || "下载失败", "info"))} className="flex items-center gap-1 text-[11px] text-primary pressable">
+            <button onClick={download} className="flex items-center gap-1 text-[11px] text-primary pressable">
               <IDownload size={13} /> 下载本剧
             </button>
           )}
@@ -57,6 +64,83 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
         {!episodes.length && <div className="text-center text-[11.5px] text-dim py-8">暂无剧集</div>}
       </div>
       {!bare && <div className="shrink-0 px-4 py-2.5 text-[10.5px] text-dim bg-s2/60">剧集 ID {videoId} · 点选即切换播放</div>}
+    </div>
+  );
+}
+
+/* ================= 下载剧集选择 ================= */
+export function DownloadPanel({ title, episodes, done, onClose, onConfirm }: {
+  title: string;
+  /** 全部集数 */
+  episodes: number[];
+  /** 已下载完成的集数（置灰、不可选） */
+  done: number[];
+  onClose: () => void;
+  onConfirm: (eps: number[]) => void;
+}) {
+  const doneSet = useMemo(() => new Set(done), [done]);
+  /* 可下载集数：排除已下载的，避免重复下载 */
+  const available = useMemo(() => episodes.filter((e) => !doneSet.has(e)), [episodes, doneSet]);
+  const [selected, setSelected] = useState<Set<number>>(() => new Set(available));
+  /* 面板打开或数据刷新时默认全选全部可下载集数 */
+  useEffect(() => { setSelected(new Set(available)); }, [available]);
+  const allSelected = available.length > 0 && available.every((e) => selected.has(e));
+
+  const toggle = (ep: number) => setSelected((prev) => {
+    const next = new Set(prev);
+    if (next.has(ep)) next.delete(ep); else next.add(ep);
+    return next;
+  });
+
+  return (
+    <div className="flex flex-col h-full">
+      <div className="shrink-0 flex items-center gap-2 px-4 h-12">
+        <span className="text-[13.5px] font-bold text-on">下载剧集</span>
+        <span className="text-[10.5px] text-mut truncate">{title}</span>
+        <button onClick={onClose} aria-label="关闭" className="ml-auto w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-mut pressable">
+          <IClose size={13} />
+        </button>
+      </div>
+
+      <div className="shrink-0 flex items-center gap-2 px-4 pb-2">
+        <span className="text-[10.5px] text-mut">
+          已选 {selected.size} 集{done.length > 0 ? ` · 已下载 ${done.length} 集` : ""}
+        </span>
+        <button onClick={() => setSelected(allSelected ? new Set() : new Set(available))}
+          disabled={!available.length}
+          className="ml-auto text-[11px] text-primary pressable disabled:text-dim">
+          {allSelected ? "取消全选" : "全选"}
+        </button>
+      </div>
+
+      <div className="flex-1 scroll-y px-4 pb-3">
+        <div className="grid grid-cols-4 gap-2">
+          {episodes.map((e) => {
+            const downloaded = doneSet.has(e);
+            const on = selected.has(e);
+            return (
+              <div key={e} className="flex flex-col items-center gap-0.5">
+                <button disabled={downloaded} onClick={() => toggle(e)}
+                  className={`w-full h-9 rounded-(--r-sm) text-[12px] font-semibold pressable ${downloaded ? "bg-s3/40 text-dim" : on ? "bg-primary text-on-primary" : "bg-s3 text-on/80"}`}>
+                  {e}
+                </button>
+                {downloaded && <span className="text-[8.5px] leading-none text-dim">已下载</span>}
+              </div>
+            );
+          })}
+        </div>
+        {!episodes.length && <div className="text-center text-[11.5px] text-dim py-8">暂无剧集</div>}
+        {!!episodes.length && !available.length && (
+          <div className="text-center text-[11px] text-dim pt-4">全部集数已下载</div>
+        )}
+      </div>
+
+      <div className="shrink-0 px-4 pt-2 pb-4">
+        <button disabled={!selected.size} onClick={() => onConfirm([...selected].sort((a, b) => a - b))}
+          className={`w-full h-10 rounded-(--r-ctl) text-[12.5px] font-semibold pressable ${selected.size ? "bg-primary text-on-primary" : "bg-s3 text-dim"}`}>
+          {selected.size ? `开始下载（${selected.size} 集）` : "请选择集数"}
+        </button>
+      </div>
     </div>
   );
 }

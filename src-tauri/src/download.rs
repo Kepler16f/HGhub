@@ -4,7 +4,7 @@
 //! 桌面端用 tauri-plugin-dialog（前端调用）选目录；安卓端直接写外置存储公共目录。
 
 use crate::api::Api;
-use crate::net::{base, edge, fetch_bytes};
+use crate::net::fetch_bytes;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -33,8 +33,10 @@ fn default_dir(app: &AppHandle) -> PathBuf {
 }
 
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    // 注意返回的是配置文件路径，不能直接用 app_data_dir（那是目录，写入会失败）
     app.path()
         .app_data_dir()
+        .map(|dir| dir.join("download_dir.json"))
         .map_err(|e| e.to_string())
 }
 
@@ -43,20 +45,27 @@ fn get_dir(app: &AppHandle) -> PathBuf {
     if let Some(d) = DOWNLOAD_DIR.lock().unwrap().clone() {
         return d;
     }
-    let d = default_dir(app);
+    // 优先恢复上次保存的目录；配置损坏或不可读时回退默认目录
+    let saved = config_path(app)
+        .ok()
+        .and_then(|cfg| std::fs::read_to_string(cfg).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.get("dir").and_then(|d| d.as_str()).map(PathBuf::from));
+    let d = saved.unwrap_or_else(|| default_dir(app));
     let _ = save_dir(app, &d);
     d
 }
 
 fn save_dir(app: &AppHandle, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // 立即创建目标目录，提前暴露路径不可写的问题（安卓公共目录需「所有文件访问」权限）
+    std::fs::create_dir_all(path).map_err(|e| format!("无法创建下载目录：{e}"))?;
+    // 配置落盘失败不影响本次设置（下次启动回退默认目录），避免因配置目录异常导致设置失败
+    if let Ok(cfg) = config_path(app) {
+        if let Some(parent) = cfg.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&cfg, serde_json::to_string(&json!({ "dir": path.to_string_lossy() })).unwrap_or_default());
     }
-    let cfg = config_path(app)?;
-    if let Some(parent) = cfg.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&cfg, serde_json::to_string(&json!({ "dir": path.to_string_lossy() })).unwrap_or_default());
     *DOWNLOAD_DIR.lock().unwrap() = Some(path.to_path_buf());
     Ok(())
 }
@@ -216,32 +225,14 @@ fn seq_iv(seq: u64) -> [u8; 16] {
 
 async fn download_episode(
     app: &AppHandle,
+    state: &Api,
     video_id: i64,
     ep: u32,
     title: &str,
     folder: &Path,
-    token: Option<&str>,
 ) -> Result<(), String> {
-    let origin = base();
-    let play = match edge(
-        &origin,
-        "POST",
-        &format!("/api/videos/{video_id}/episodes/{ep}/playback"),
-        Some(json!({})),
-        token,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(_) => edge(
-            &origin,
-            "GET",
-            &format!("/api/videos/{video_id}/play?ep={ep}&page_texts=0"),
-            None,
-            token,
-        )
-        .await?,
-    };
+    // 与播放共用同一套取地址逻辑（新接口的 streams 字段会回填到 video_url）
+    let play = crate::api::play_info(state, video_id, ep).await?;
 
     let video_url = play
         .get("video_url")
@@ -267,30 +258,58 @@ async fn download_episode(
     }
 
     let total = pl.segments.len();
-    for (i, seg) in pl.segments.iter().enumerate() {
+    // 分片并发下载：串行逐片是整集下载慢的主因，这里开 8 路并发、按播放顺序落盘
+    const MAX_CONCURRENCY: usize = 8;
+    let mut pending: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut next_spawn = 0usize;
+    let mut next_write = 0usize;
+
+    while next_write < total {
         if *CANCEL.lock().unwrap() {
+            tasks.abort_all();
             let _ = std::fs::remove_file(&tmp_path);
             return Err("已取消".into());
         }
 
-        let (_, bytes) = fetch_bytes(&seg.url).await?;
+        // 补满并发窗口
+        while next_spawn < total && tasks.len() < MAX_CONCURRENCY {
+            let seg = &pl.segments[next_spawn];
+            let url = seg.url.clone();
+            let seq = seg.seq;
+            let key = pl.key.clone();
+            let iv = pl.iv;
+            let index = next_spawn;
+            tasks.spawn(async move {
+                let (_, bytes) = fetch_bytes(&url).await?;
+                // AES-128-CBC 按分片独立解密，可安全并发
+                let data = if let Some(key) = key {
+                    let iv = iv.unwrap_or_else(|| seq_iv(seq));
+                    aes128_cbc_decrypt(&key, &iv, &bytes)
+                } else {
+                    bytes
+                };
+                Ok::<(usize, Vec<u8>), String>((index, data))
+            });
+            next_spawn += 1;
+        }
 
-        let data: Vec<u8> = if let Some(ref key) = pl.key {
-            let iv = pl.iv.unwrap_or_else(|| seq_iv(seg.seq));
-            aes128_cbc_decrypt(key, &iv, &bytes)
-        } else {
-            bytes
-        };
+        // 等待任意分片完成；只有轮到顺序号时才写盘，保证输出文件顺序正确
+        let Some(joined) = tasks.join_next().await else { break };
+        let (index, data) = joined.map_err(|e| format!("分片下载失败：{e}"))??;
+        pending.insert(index, data);
+        while let Some(data) = pending.remove(&next_write) {
+            std::io::Write::write_all(&mut file, &data).map_err(|e| e.to_string())?;
+            next_write += 1;
 
-        std::io::Write::write_all(&mut file, &data).map_err(|e| e.to_string())?;
-
-        let msg = json!({
-            "ep": ep,
-            "segment": i + 1,
-            "segment_total": total,
-            "status": "downloading",
-        });
-        let _ = app.emit("download://progress", &msg);
+            let msg = json!({
+                "ep": ep,
+                "segment": next_write,
+                "segment_total": total,
+                "status": "downloading",
+            });
+            let _ = app.emit("download://progress", &msg);
+        }
     }
 
     drop(file);
@@ -323,6 +342,43 @@ pub async fn download_dir_set(app: AppHandle, dir: String) -> Result<String, Str
     Ok(path.to_string_lossy().to_string())
 }
 
+/// 查询某部剧已经下载完成的集数（扫描「剧名」目录下的 mp4 文件）。
+/// 下载面板据此把已下载的集数置灰，避免重复下载。
+#[tauri::command]
+pub async fn download_done_episodes(app: AppHandle, title: String) -> Result<Vec<u32>, String> {
+    let dir = get_dir(&app).join(sanitize(&title));
+    let mut done = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(done);
+    };
+    let prefix = format!("{title}_第");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(rest) = name.strip_prefix(&prefix) {
+            if let Some(ep) = rest.strip_suffix("集.mp4").and_then(|n| n.parse::<u32>().ok()) {
+                done.push(ep);
+            }
+        }
+    }
+    done.sort_unstable();
+    done.dedup();
+    Ok(done)
+}
+
+/// 检查安卓端是否有写入下载目录的权限（桌面端恒为 true）。
+#[tauri::command]
+pub async fn download_permission_check(app: AppHandle) -> Result<bool, String> {
+    use tauri_plugin_android_storage::StoragePermissionExt;
+    app.storage_permission().check()
+}
+
+/// 触发安卓端授权流程：首次下载前调用（Android 11+ 跳系统设置页）。
+#[tauri::command]
+pub async fn download_permission_request(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_android_storage::StoragePermissionExt;
+    app.storage_permission().request()
+}
+
 #[tauri::command]
 pub async fn download_series(
     app: AppHandle,
@@ -333,12 +389,20 @@ pub async fn download_series(
     *CANCEL.lock().unwrap() = false;
 
     let state = app.state::<Api>();
-    let origin = base();
-    let token = state.session.token(&origin);
 
     let dir = get_dir(&app);
     let folder = dir.join(sanitize(&title));
-    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    // 安卓端写公共存储依赖「所有文件访问」权限，失败时给出可操作的提示
+    std::fs::create_dir_all(&folder).map_err(|e| {
+        #[cfg(target_os = "android")]
+        {
+            format!("创建下载目录失败：{e}。请到系统设置 → 应用 → HGhub → 授予「所有文件访问」权限后重试")
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            format!("创建下载目录失败：{e}")
+        }
+    })?;
 
     let total = episodes.len();
     for (i, &ep) in episodes.iter().enumerate() {
@@ -354,7 +418,7 @@ pub async fn download_series(
         });
         let _ = app.emit("download://progress", &msg);
 
-        if let Err(e) = download_episode(&app, video_id, ep, &title, &folder, token.as_deref()).await {
+        if let Err(e) = download_episode(&app, state.inner(), video_id, ep, &title, &folder).await {
             let msg = json!({ "ep": ep, "status": "error", "error": e });
             let _ = app.emit("download://progress", &msg);
             return Err(e);

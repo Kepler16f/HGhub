@@ -20,6 +20,10 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const playbackLog = usePlaybackLog();
   const [copyingLog, setCopyingLog] = useState(false);
   const [dlDir, setDlDir] = useState("");
+  /* 下载目录手动设置弹窗（安卓无系统目录选择器，桌面选择器失败时也回退到这里） */
+  const [dlDirOpen, setDlDirOpen] = useState(false);
+  const [dlDirInput, setDlDirInput] = useState("");
+  const [dlDefaultDir, setDlDefaultDir] = useState("");
 
   const readLine = () => {
     api.lineState().then((s) => setLineBase(s.base)).catch(() => {});
@@ -27,8 +31,39 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   useEffect(readLine, []);
   useEffect(() => { void initPlaybackLog(); }, []);
   useEffect(() => {
-    api.downloadDirGet().then((r: { dir: string }) => setDlDir(r.dir)).catch(() => {});
+    api.downloadDirGet()
+      .then((r: { dir: string; default: string }) => {
+        setDlDir(r.dir);
+        setDlDefaultDir(r.default || r.dir);
+      })
+      .catch(() => {});
   }, []);
+
+  /* 打开下载目录手动设置弹窗：填入当前目录，便于直接修改 */
+  const openDirSetting = async () => {
+    try {
+      const info = await api.downloadDirGet();
+      setDlDirInput(info.dir || info.default);
+      if (info.default) setDlDefaultDir(info.default);
+    } catch {
+      setDlDirInput(dlDir || dlDefaultDir);
+    }
+    setDlDirOpen(true);
+  };
+
+  /* 保存手动输入的下载目录 */
+  const saveDirSetting = async () => {
+    const dir = dlDirInput.trim();
+    if (!dir) { toast("请输入下载目录路径", "info"); return; }
+    try {
+      const saved = await api.downloadDirSet(dir);
+      setDlDir(saved);
+      setDlDirOpen(false);
+      toast("下载目录已更新", "ok");
+    } catch (e) {
+      toast((e as Error).message || "设置下载目录失败", "info");
+    }
+  };
 
   const updateStatus = () => {
     switch (ups.phase) {
@@ -115,6 +150,12 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
 
           <Section title="下载">
             <button onClick={async () => {
+              // 安卓端系统目录选择器不可用（plugin-dialog 仅支持文件选择），
+              // 直接打开应用内手动设置目录弹窗，避免点击后报「选择目录失败」。
+              if (platform === "android") {
+                void openDirSetting();
+                return;
+              }
               try {
                 const { open } = await import("@tauri-apps/plugin-dialog");
                 const selected = await open({ directory: true, multiple: false, title: "选择下载保存目录" });
@@ -123,8 +164,9 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                   setDlDir(selected);
                   toast("下载目录已更新", "ok");
                 }
-              } catch (e) {
-                toast((e as Error).message || "选择目录失败", "info");
+              } catch {
+                // 系统选择器不可用（如缺少桌面 portal、浏览器预览）时回退到手动输入
+                void openDirSetting();
               }
             }} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IDownload size={16} /></span>
@@ -325,6 +367,27 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
             }} className="flex-1 h-9 rounded-(--r-ctl) bg-primary text-[12.5px] font-semibold text-on-primary pressable disabled:opacity-60">
               {clearing ? "清理中…" : "确定清理"}
             </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* 下载目录手动设置：安卓没有系统目录选择器，桌面选择器失败时也回退到这里 */}
+      <Modal open={dlDirOpen} onClose={() => setDlDirOpen(false)} width={360}>
+        <div className="p-5">
+          <div className="text-[14.5px] font-bold text-on">下载保存目录</div>
+          <p className="text-[11px] text-mut leading-relaxed mt-2">
+            {platform === "android"
+              ? "填写外置存储路径（如 /storage/emulated/0/HGhub），并确保已在系统设置中授予「所有文件访问」权限。"
+              : "填写本机保存路径；目录不存在时会在下载前自动创建。"}
+          </p>
+          <input value={dlDirInput} onChange={(e) => setDlDirInput(e.target.value)}
+            placeholder="/storage/emulated/0/HGhub"
+            className="mt-3 w-full h-10 rounded-(--r-ctl) bg-s4 px-3 text-[12px] text-on placeholder-dim outline-none focus:bg-s3" />
+          <button onClick={() => setDlDirInput(dlDefaultDir)} disabled={!dlDefaultDir}
+            className="mt-2 text-[11px] text-primary pressable disabled:text-dim">使用默认目录</button>
+          <div className="flex gap-2 mt-4">
+            <button onClick={() => setDlDirOpen(false)} className="flex-1 h-9 rounded-(--r-ctl) bg-s3 text-[12.5px] text-on/80 pressable">取消</button>
+            <button onClick={saveDirSetting} className="flex-1 h-9 rounded-(--r-ctl) bg-primary text-[12.5px] font-semibold text-on-primary pressable">保存</button>
           </div>
         </div>
       </Modal>

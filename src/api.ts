@@ -119,6 +119,11 @@ export const api = {
   /* 下载：播放列表（单部剧全部集数） */
   downloadDirGet: () => call<{ dir: string; default: string }>("download_dir_get"),
   downloadDirSet: (dir: string) => call<string>("download_dir_set", { dir }),
+  /** 已下载完成的集数（用于下载面板置灰，避免重复下载） */
+  downloadDoneEpisodes: (title: string) => call<number[]>("download_done_episodes", { title }),
+  /** 安卓端存储权限：首次下载前检查 / 触发申请（桌面端恒为 true） */
+  downloadPermissionCheck: () => call<boolean>("download_permission_check"),
+  downloadPermissionRequest: () => call<void>("download_permission_request"),
   downloadSeries: (videoId: number, title: string, episodes: number[]) =>
     call<void>("download_series", { videoId, title, episodes }),
   downloadCancel: () => call<void>("download_cancel"),
