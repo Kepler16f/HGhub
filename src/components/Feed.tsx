@@ -59,6 +59,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const [panel, setPanel] = useState<"episodes" | "comments" | "article" | "detail" | null>(null);
   /* 下载选集面板：全部集数 + 已下载集数（null 表示未打开） */
   const [dlPicker, setDlPicker] = useState<{ episodes: number[]; done: number[] } | null>(null);
+  /* 打开下载面板时播放器正在用的地址：下载优先沿用同一条链路 */
+  const dlSourceRef = useRef<{ ep: number; url: string }>({ ep: 0, url: "" });
   /* 权限申请跳转系统设置后，返回应用时自动续接下载 */
   const pendingDownloadRef = useRef(false);
   const [descOpen, setDescOpen] = useState(false);
@@ -217,6 +219,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const openDownloadPicker = async () => {
     const title = meta.title;
     if (!title) { toast("标题加载中，请稍后再试", "info"); return; }
+    // 记下播放器当前实际使用的地址：下载会先沿用它，保证和「能播的链路」一致
+    dlSourceRef.current = { ep: curEp, url: playUrl };
     try {
       if (isAndroid) {
         const granted = await api.downloadPermissionCheck();
@@ -263,7 +267,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const title = meta.title;
     setDlPicker(null);
     if (!eps.length) return;
-    startDownload(curId, title, eps)
+    // 只有当前集被选中时才复用播放地址；其余集由后端按当前线路重新解析
+    const src = dlSourceRef.current;
+    const source = src.url && eps.includes(src.ep) ? { ep: src.ep, url: src.url } : undefined;
+    startDownload(curId, title, eps, source)
       .then((queued) => toast(queued ? `已加入下载队列「${title}」` : "所选集数均已下载", queued ? "ok" : "info"))
       .catch((e) => toast((e as Error).message || "下载失败", "info"));
   };
@@ -468,6 +475,16 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     setPortraitFit("contain");
     setZoom({ scale: 1, x: 0, y: 0, gesturing: false });
   }, [playKey]);
+
+  /* 观看线路变了：旧线路的播放地址/分片签名都失效，丢掉缓存并按新线路重新解析。
+     下载侧同理（Rust 记录线路代数，切换后自动重新取一遍下载元数据）。 */
+  const lineVersionRef = useRef(store.lineVersion);
+  useEffect(() => {
+    if (lineVersionRef.current === store.lineVersion) return;
+    lineVersionRef.current = store.lineVersion;
+    setPlayUrls({});
+    setPlayTry((v) => v + 1);
+  }, [store.lineVersion]);
 
   /* 进出全屏时复位双指缩放并校准滚动条位置 */
   useEffect(() => {

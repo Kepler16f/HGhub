@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../store";
 import { Empty } from "../components/ui";
+import { hostOf } from "../api";
 import {
   pauseTask, refreshDownloadTasks, removeTask, resumeTask, retryEpisode, taskDoneCount, taskFailedEpisodes, taskPercent,
   useDownloadTasks, type DownloadEpisodeStatus, type DownloadTask, type DownloadTaskStatus,
@@ -177,6 +178,12 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
                   )}
                   {task.error && task.status === "error" && (
                     <div className="text-danger/90 mt-0.5 break-all">{task.error}</div>
+                  )}
+                  {task.line && (
+                    <div className="mt-0.5 truncate" title={task.line}>
+                      线路 {hostOf(task.line)}
+                      {downloading ? " · 切线路后会自动按新线路重新取地址" : ""}
+                    </div>
                   )}
                   <div className="mt-0.5 break-all">保存到 {task.folder}</div>
                 </div>

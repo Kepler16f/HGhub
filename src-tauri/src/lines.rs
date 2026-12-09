@@ -26,6 +26,8 @@ const DEFAULT_SUBDOMAINS: [&str; 19] = [
 const MIRROR_MAX: usize = 60;
 /// 单条线路探测超时
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// 同时探测的线路条数（逐条完成后立即补位，避免慢线路拖住整批）
+const PROBE_CONCURRENCY: usize = 6;
 
 pub fn fixed() -> Value {
     json!(FIXED
@@ -186,21 +188,38 @@ pub async fn probe_api(origin: &str) -> Result<u64, (Option<u16>, String)> {
 }
 
 /// 可达性探测（并发 6 条一组）。只报结果，不做自动切换。
-pub async fn probe(urls: Vec<String>) -> Value {
-    let mut out: Vec<Value> = Vec::new();
-    for chunk in urls.chunks(6) {
-        let mut handles = Vec::new();
-        for u in chunk {
-            let u = u.clone();
-            handles.push(tokio::spawn(async move { probe_one(u).await }));
-        }
-        for h in handles {
-            if let Ok(v) = h.await {
-                out.push(v);
-            }
+///
+/// 结果**逐条回调**：每测完一条就交给调用方（Tauri 命令据此推事件给前端），
+/// 前端可以立刻显示延迟/速度并按结果重排，而不是等整批跑完再一次性刷新。
+/// 返回值仍按**入参顺序**排列（事件是完成顺序），保证旧调用方的下标语义不变。
+pub async fn probe_with<F: Fn(&Value)>(urls: Vec<String>, on_result: F) -> Value {
+    let total = urls.len();
+    let mut slots: Vec<Option<Value>> = vec![None; total];
+    let mut next = 0usize;
+    let mut tasks: tokio::task::JoinSet<(usize, Value)> = tokio::task::JoinSet::new();
+
+    let spawn = |index: usize, tasks: &mut tokio::task::JoinSet<(usize, Value)>| {
+        let url = urls[index].clone();
+        tasks.spawn(async move { (index, probe_one(url).await) });
+    };
+
+    // 先填满并发窗口，之后「完成一条补一条」，保持窗口一直满载
+    while next < total && tasks.len() < PROBE_CONCURRENCY {
+        spawn(next, &mut tasks);
+        next += 1;
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((index, item)) = joined else { continue };
+        on_result(&item);
+        slots[index] = Some(item);
+        if next < total {
+            spawn(next, &mut tasks);
+            next += 1;
         }
     }
-    json!(out)
+
+    json!(slots.into_iter().flatten().collect::<Vec<_>>())
 }
 
 async fn probe_one(url: String) -> Value {
@@ -445,7 +464,7 @@ var foreverUrls = [
         ];
         println!(
             "{}",
-            serde_json::to_string_pretty(&probe(urls).await).expect("json")
+            serde_json::to_string_pretty(&probe_with(urls, |_| {}).await).expect("json")
         );
     }
 }

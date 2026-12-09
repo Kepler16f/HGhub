@@ -86,10 +86,17 @@ pub async fn line_mirrors() -> Result<Value, String> {
 }
 
 /// 可达性探测：只报结果，不做自动检查 / 自动切换。
+///
+/// 每测完一条就通过 `line://probe` 事件推给前端（实时显示延迟/速度并重排），
+/// 返回值仍是完整数组，作为事件丢失时的兜底。
 #[tauri::command]
-pub async fn line_probe(urls: Vec<String>) -> Result<Value, String> {
+pub async fn line_probe(app: tauri::AppHandle, urls: Vec<String>) -> Result<Value, String> {
+    use tauri::Emitter;
     crate::net::refresh_client();
-    Ok(crate::lines::probe(urls).await)
+    Ok(crate::lines::probe_with(urls, |item| {
+        let _ = app.emit("line://probe", item);
+    })
+    .await)
 }
 
 /* ───────────────────────── 更新检查 ───────────────────────── */

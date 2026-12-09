@@ -32,6 +32,8 @@ export type DownloadTask = {
   error: string;
   created_at: number;
   updated_at: number;
+  /** 最近一次解析下载地址所用的线路（origin），切换线路后会变化 */
+  line?: string;
 };
 
 type Snapshot = { tasks: DownloadTask[]; ready: boolean };
@@ -117,8 +119,15 @@ export async function loadDownloadInfo(videoId: number, title: string): Promise<
 }
 
 /** 发起下载：episodes 为下载面板里选中的集数；不传时回退为整部剧。
+ *  source 传入播放器正在使用的地址与集数：后端会优先沿用同一条链路，
+ *  避免「接口重新解析拿到另一条不通的 CDN」导致播放正常、下载超时。
  *  返回是否真的入队（全部已下载时为 false）。 */
-export async function startDownload(videoId: number, title: string, episodes?: number[]): Promise<boolean> {
+export async function startDownload(
+  videoId: number,
+  title: string,
+  episodes?: number[],
+  source?: { url?: string; ep?: number },
+): Promise<boolean> {
   ensureListening();
   let list = episodes ?? [];
   if (!list.length) {
@@ -127,7 +136,7 @@ export async function startDownload(videoId: number, title: string, episodes?: n
     list = (detail.episodes || []).map((e) => e.ep_num);
   }
   if (!list.length) throw new Error("该剧暂无集数");
-  const res = await api.downloadSeries(videoId, title, list);
+  const res = await api.downloadSeries(videoId, title, list, source);
   await refresh();
   return !!res?.id;
 }

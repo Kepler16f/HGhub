@@ -7,20 +7,51 @@
 //!
 //! 每集下载 m3u8 → 解析分片 → 逐片下载（按需 AES-128-CBC 解密）→ 合并为单个 .mp4。
 //! 桌面端用 tauri-plugin-dialog（前端调用）选目录；安卓端直接写外置存储公共目录。
+//!
+//! # 为什么播放正常、下载却一直超时
+//!
+//! 1. 播放器一次只取 1~2 个分片，20 秒超时够用；下载并发拉取会把带宽摊薄，
+//!    单个分片经常超过 20 秒 ⇒ 直接被判「请求超时」。这里给分片单独放宽超时，
+//!    并用「自适应并发」代替固定 8 路：失败就降并发，稳定后再慢慢加回来。
+//! 2. 上游的播放地址带时效签名（auth_key），并发重试一多、耗时一长就会 403/超时。
+//!    单集内允许按**当前线路**重新走一遍取地址流程拿到新的元数据，再接着下载。
+//! 3. 站点可能返回主播放列表（多码率），旧实现把子列表当分片下载，成品是坏文件。
+//!    这里会先挑最高码率的子列表，再按分片清单下载。
+//! 4. 用户切了观看线路后，旧线路的地址/节点已经不可用。下载任务记录线路代数，
+//!    一旦发现线路变了就立刻放弃当前链路，按新线路重新解析（不计入失败次数）。
 
 use crate::api::Api;
-use crate::net::fetch_bytes;
+use crate::net::{base, base_generation, fetch_media};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager as TauriManager};
 
 const CANCELED: &str = "已取消";
-/// 单集每次下载（自动或手动重试）最多尝试的次数（每次失败会重新拉播放列表和全部分片）。
-const MAX_ATTEMPTS: u32 = 5;
+/// 内部信号：下载途中线路被切换，需要按新线路重新解析（不计入失败次数）。
+const LINE_CHANGED: &str = "__line_changed__";
+/// 单集最多尝试次数（每次失败都会重新拉播放地址与全部分片）。
+const MAX_ATTEMPTS: u32 = 3;
+/// 单个分片的内部重试次数（失败后由外层降低并发再试）。
+const SEG_ATTEMPTS: usize = 2;
+/// 单个分片超时：播放器只等 20 秒，下载必须放宽（并发会摊薄带宽）。
+const SEG_TIMEOUT: Duration = Duration::from_secs(45);
+/// 播放列表 / AES Key / init 段超时。
+const PL_TIMEOUT: Duration = Duration::from_secs(25);
+/// 自适应并发窗口：起始 / 上限（慢线路、代理限连接数时 8 路必然超时）。
+const CONCURRENCY_START: usize = 3;
+const CONCURRENCY_MAX: usize = 4;
+/// 允许「下载到一半等重试」时分片缓存的最大领先量，避免内存无限增长。
+const LOOKAHEAD_MAX: usize = 6;
+/// 单集内允许重新获取下载元数据的次数（auth_key 过期 / CDN 换节点）。
+const REFRESH_LIMIT: usize = 2;
+/// 播放器地址提示的有效期（秒）：过期就重新走接口解析。
+const HINT_TTL_SECS: u64 = 900;
 
 fn now_ts() -> u64 {
     SystemTime::now()
@@ -73,6 +104,19 @@ pub struct DownloadTask {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+    /// 最近一次解析下载地址所用的线路（origin），切换线路后会被刷新。
+    #[serde(default)]
+    pub line: String,
+    /// 播放器正在使用的地址：同一链路已验证可用，优先拿它下载。
+    /// 带时效签名，只在本进程内有效，不落盘也不发给前端。
+    #[serde(skip)]
+    pub source_url: String,
+    /// `source_url` 对应的集数（只对这一集有效）。
+    #[serde(skip)]
+    pub source_ep: u32,
+    /// `source_url` 的记录时间，超过 [`HINT_TTL_SECS`] 视为过期。
+    #[serde(skip)]
+    pub source_at: u64,
 }
 
 struct DownloadQueue {
@@ -270,15 +314,19 @@ fn scan_done(folder: &Path, title: &str) -> Vec<u32> {
 
 /* ───────────────────────── m3u8 解析 ───────────────────────── */
 
+/// 一个分片：URL、媒体序号（决定默认 IV）、以及它自己的 AES Key（支持密钥轮换）。
+#[derive(Debug)]
 struct SegmentInfo {
     url: String,
     seq: u64,
+    key_url: Option<String>,
+    iv: Option<[u8; 16]>,
 }
 
-struct PlaylistData {
+#[derive(Debug)]
+struct MediaPlaylist {
     segments: Vec<SegmentInfo>,
-    key: Option<Vec<u8>>,
-    iv: Option<[u8; 16]>,
+    key_urls: Vec<String>,
     init_url: Option<String>,
 }
 
@@ -306,69 +354,183 @@ fn parse_hex_iv(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-async fn fetch_playlist(url: &str) -> Result<PlaylistData, String> {
-    let (_, bytes) = fetch_bytes(url).await?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| "播放列表不是 UTF-8")?;
+/// 解析 `KEY=VALUE,KEY="V,V"` 形式的属性表：引号内的逗号不是分隔符。
+fn hls_attrs(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut quoted = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                buf.push(ch);
+            }
+            ',' if !quoted => {
+                push_attr(&mut out, &buf);
+                buf.clear();
+            }
+            _ => buf.push(ch),
+        }
+    }
+    push_attr(&mut out, &buf);
+    out
+}
 
-    let mut segments = Vec::new();
-    let mut key_url: Option<String> = None;
-    let mut iv_hex: Option<String> = None;
-    let mut init_url: Option<String> = None;
-    let mut seq: u64 = 0;
+fn push_attr(out: &mut Vec<(String, String)>, raw: &str) {
+    if let Some((key, value)) = raw.split_once('=') {
+        let key = key.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        out.push((key, value.trim().trim_matches('"').to_string()));
+    }
+}
 
-    for line in text.lines() {
-        let line = line.trim();
+fn attr(attrs: &[(String, String)], key: &str) -> Option<String> {
+    attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+}
+
+/// 主播放列表里的子列表：`#EXT-X-STREAM-INF` 后面那一行 URI。
+fn parse_master_variants(base: &str, text: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut pending: Option<u64> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with("#EXT-X-KEY:") {
-            let attrs = &line["#EXT-X-KEY:".len()..];
-            for attr in attrs.split(',') {
-                let attr = attr.trim();
-                if let Some(v) = attr.strip_prefix("URI=") {
-                    let v = v.trim().trim_matches('"');
-                    key_url = Some(absolutize(url, v));
-                } else if let Some(v) = attr.strip_prefix("IV=") {
-                    iv_hex = Some(v.trim().to_string());
-                }
-            }
-        } else if line.starts_with("#EXT-X-MAP:") {
-            let attrs = &line["#EXT-X-MAP:".len()..];
-            for attr in attrs.split(',') {
-                let attr = attr.trim();
-                if let Some(v) = attr.strip_prefix("URI=") {
-                    let v = v.trim().trim_matches('"');
-                    init_url = Some(absolutize(url, v));
-                }
-            }
-        } else if !line.starts_with('#') {
-            segments.push(SegmentInfo {
-                url: absolutize(url, line),
-                seq,
-            });
-            seq += 1;
+        if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            let attrs = hls_attrs(rest);
+            let bandwidth = attr(&attrs, "BANDWIDTH")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            pending = Some(bandwidth);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(bandwidth) = pending.take() {
+            out.push((absolutize(base, line), bandwidth));
         }
     }
+    out
+}
 
-    let key = if let Some(kurl) = key_url {
-        let (_, kbytes) = fetch_bytes(&kurl).await?;
-        Some(kbytes)
-    } else {
-        None
-    };
+/// 解析媒体播放列表（分片清单）。`#EXT-X-KEY` 可能多次出现，逐片记录对应的密钥。
+fn parse_media_playlist(base: &str, text: &str) -> Result<MediaPlaylist, String> {
+    let body = text.trim_start_matches('\u{feff}');
+    if !body.trim_start().starts_with("#EXTM3U") {
+        return Err("播放列表响应不是 HLS（可能是防盗链或错误页）".into());
+    }
 
-    let iv = if let Some(h) = &iv_hex {
-        parse_hex_iv(h)
-    } else {
-        None
-    };
+    let mut segments: Vec<SegmentInfo> = Vec::new();
+    let mut key_urls: Vec<String> = Vec::new();
+    let mut init_url: Option<String> = None;
+    let mut seq_base: u64 = 0;
+    let mut current_key: Option<String> = None;
+    let mut current_iv: Option<[u8; 16]> = None;
 
-    Ok(PlaylistData {
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            seq_base = rest.trim().parse().unwrap_or(0);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+            let attrs = hls_attrs(rest);
+            let method = attr(&attrs, "METHOD").unwrap_or_default().to_ascii_uppercase();
+            let iv = attr(&attrs, "IV").and_then(|v| parse_hex_iv(&v));
+            match method.as_str() {
+                "" | "NONE" => {
+                    current_key = None;
+                    current_iv = None;
+                }
+                "AES-128" => {
+                    let uri = attr(&attrs, "URI").ok_or("AES-128 缺少 KEY 地址")?;
+                    current_key = Some(absolutize(base, &uri));
+                    current_iv = iv;
+                }
+                other => {
+                    return Err(format!("暂不支持 {other} 加密的播放列表"));
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            let attrs = hls_attrs(rest);
+            if let Some(uri) = attr(&attrs, "URI") {
+                init_url = Some(absolutize(base, &uri));
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let key_url = current_key.clone();
+        if let Some(k) = &key_url {
+            if !key_urls.iter().any(|u| u == k) {
+                key_urls.push(k.clone());
+            }
+        }
+        segments.push(SegmentInfo {
+            url: absolutize(base, line),
+            seq: seq_base + segments.len() as u64,
+            key_url,
+            iv: current_iv,
+        });
+    }
+
+    Ok(MediaPlaylist {
         segments,
-        key,
-        iv,
+        key_urls,
         init_url,
     })
+}
+
+async fn fetch_playlist_text(url: &str) -> Result<String, String> {
+    let (_, bytes) = fetch_media(url, PL_TIMEOUT).await?;
+    String::from_utf8(bytes).map_err(|_| "播放列表不是 UTF-8 文本".to_string())
+}
+
+/// 取分片清单：主列表先挑最高码率的子列表，再解析成分片。
+async fn load_media_playlist(url: &str) -> Result<MediaPlaylist, String> {
+    let mut current = url.to_string();
+    let mut text = fetch_playlist_text(&current).await?;
+    for _ in 0..2 {
+        let variants = parse_master_variants(&current, &text);
+        if variants.is_empty() {
+            break;
+        }
+        let Some((next, _)) = variants.into_iter().max_by_key(|(_, bandwidth)| *bandwidth) else {
+            break;
+        };
+        current = next;
+        text = fetch_playlist_text(&current).await?;
+    }
+    parse_media_playlist(&current, &text)
+}
+
+/// 按 URL 去重拉取 AES Key（密钥轮换时一个清单可能有多个 Key）。
+async fn load_keys(urls: &[String]) -> Result<HashMap<String, Vec<u8>>, String> {
+    let mut out = HashMap::new();
+    for url in urls {
+        if out.contains_key(url) {
+            continue;
+        }
+        let (_, bytes) = fetch_media(url, PL_TIMEOUT).await?;
+        if bytes.len() != 16 {
+            return Err(format!("AES Key 长度异常（{} 字节）", bytes.len()));
+        }
+        out.insert(url.clone(), bytes);
+    }
+    Ok(out)
 }
 
 /* ───────────────────────── AES-128-CBC 解密分片 ───────────────────────── */
@@ -465,6 +627,46 @@ fn mark_episode(task_id: u64, ep: u32, status: &str, error: &str) {
             t.error.clear();
         }
         t.updated_at = now_ts();
+    }
+}
+
+/// 记录本次下载实际使用的线路（切换线路后 UI 会显示新线路）。
+fn set_task_line(app: &AppHandle, task_id: u64, line: &str) {
+    let changed = {
+        let mut m = lock();
+        match m.tasks.iter_mut().find(|t| t.id == task_id) {
+            Some(t) if t.line != line => {
+                t.line = line.to_string();
+                t.updated_at = now_ts();
+                true
+            }
+            _ => false,
+        }
+    };
+    if changed {
+        emit_tasks(app);
+    }
+}
+
+/// 播放器正在使用的地址（同一链路、已验证可用），只对记录时的那一集且未过期时生效。
+fn hint_for(task_id: u64, ep: u32) -> Option<String> {
+    let m = lock();
+    let t = m.tasks.iter().find(|t| t.id == task_id)?;
+    if t.source_ep != ep || t.source_url.is_empty() {
+        return None;
+    }
+    if now_ts().saturating_sub(t.source_at) > HINT_TTL_SECS {
+        return None;
+    }
+    Some(t.source_url.clone())
+}
+
+fn clear_hint(task_id: u64) {
+    let mut m = lock();
+    if let Some(t) = m.tasks.iter_mut().find(|t| t.id == task_id) {
+        t.source_url.clear();
+        t.source_ep = 0;
+        t.source_at = 0;
     }
 }
 
@@ -642,6 +844,93 @@ async fn run_worker(app: AppHandle) {
 
 /* ───────────────────────── 下载一集 ───────────────────────── */
 
+/// 一集的下载计划（播放列表 + 已取好的密钥 + init 段）。
+struct Plan {
+    segments: Vec<SegmentInfo>,
+    keys: HashMap<String, Vec<u8>>,
+    init: Option<Vec<u8>>,
+}
+
+/// 按地址构建下载计划：解析（可能的两级）播放列表、拉取 Key 与 init 段。
+async fn build_plan(video_url: &str) -> Result<Plan, String> {
+    let playlist = load_media_playlist(video_url).await?;
+    if playlist.segments.is_empty() {
+        return Err("播放列表没有分片".into());
+    }
+    let keys = load_keys(&playlist.key_urls).await?;
+    let init = match playlist.init_url.as_deref() {
+        Some(url) => Some(fetch_media(url, PL_TIMEOUT).await?.1),
+        None => None,
+    };
+    Ok(Plan {
+        segments: playlist.segments,
+        keys,
+        init,
+    })
+}
+
+/// 取本集的下载元数据。
+///
+/// 顺序：
+/// 1. 播放器正在用的地址（同一条链路，已经证明能播）——避免「接口重新解析拿到另一条
+///    不通的 CDN」这种播放正常、下载超时的情况；
+/// 2. 走当前线路的播放接口重新解析（切线路后必须走这一步）。
+///
+/// 每次解析都会把实际线路记到任务上，UI 据此显示「当前下载线路」。
+async fn resolve_plan(
+    app: &AppHandle,
+    state: &Api,
+    task_id: u64,
+    video_id: i64,
+    ep: u32,
+) -> Result<Plan, String> {
+    let line = base();
+    let mut hint_err: Option<String> = None;
+
+    if let Some(url) = hint_for(task_id, ep) {
+        match build_plan(&url).await {
+            Ok(plan) => {
+                // 提示只当一次「引导」：后续刷新必须走接口拿新签名，不能反复用同一个地址
+                clear_hint(task_id);
+                set_task_line(app, task_id, &line);
+                crate::playback_log::record(
+                    "download.plan_ready",
+                    json!({"task": task_id, "ep": ep, "source": "playback_hint", "segments": plan.segments.len()}),
+                );
+                return Ok(plan);
+            }
+            Err(e) => {
+                // 播放器地址可能已经过期：丢掉提示，改走接口重新解析
+                clear_hint(task_id);
+                hint_err = Some(e);
+            }
+        }
+    }
+
+    let play = crate::api::play_info(state, video_id, ep).await?;
+    let video_url = play
+        .get("video_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "暂无播放地址".to_string())?;
+
+    let plan = match build_plan(video_url).await {
+        Ok(plan) => plan,
+        Err(e) => {
+            return Err(match hint_err {
+                Some(hint) => format!("{e}（播放器地址也不可用：{hint}）"),
+                None => e,
+            })
+        }
+    };
+    set_task_line(app, task_id, &line);
+    crate::playback_log::record(
+        "download.plan_ready",
+        json!({"task": task_id, "ep": ep, "source": "api", "segments": plan.segments.len()}),
+    );
+    Ok(plan)
+}
+
 async fn download_episode_with_retry(
     app: &AppHandle,
     task_id: u64,
@@ -651,14 +940,38 @@ async fn download_episode_with_retry(
     folder: &Path,
 ) -> Result<(), String> {
     let mut last = String::from("下载失败");
-    for attempt in 1..=MAX_ATTEMPTS {
+    let mut attempt = 0u32;
+    let mut line_restarts = 0u32;
+
+    while attempt < MAX_ATTEMPTS {
         if cancel_requested(task_id) {
             return Err(CANCELED.into());
         }
-        match download_episode(app, task_id, video_id, ep, title, folder).await {
+        // 记录本次使用的线路代数：跑的过程中线路被切换就立刻重来
+        let generation = base_generation();
+        match download_episode(app, task_id, video_id, ep, title, folder, generation).await {
             Ok(()) => return Ok(()),
             Err(e) if e == CANCELED => return Err(e),
+            Err(e) if e == LINE_CHANGED => {
+                line_restarts += 1;
+                if line_restarts > 8 {
+                    last = "线路反复切换，已停止该集下载".into();
+                    break;
+                }
+                // 线路变了不是「下载失败」，不累计失败次数，直接按新线路重新解析
+                set_task_error(
+                    task_id,
+                    format!("线路已切换，正在按新线路重新获取第 {ep} 集下载地址…"),
+                );
+                emit_tasks(app);
+                crate::playback_log::record(
+                    "download.line_changed",
+                    json!({"task": task_id, "ep": ep, "restart": line_restarts, "line_host": url::Url::parse(&base()).ok().and_then(|u| u.host_str().map(str::to_owned))}),
+                );
+                continue;
+            }
             Err(e) => {
+                attempt += 1;
                 let attempts = record_failure(task_id, ep, e.clone());
                 last = e;
                 if attempt < MAX_ATTEMPTS {
@@ -667,7 +980,7 @@ async fn download_episode_with_retry(
                         format!("第 {ep} 集下载失败（累计重试 {attempts} 次），正在自动重试（{attempt}/{MAX_ATTEMPTS}）"),
                     );
                     emit_tasks(app);
-                    tokio::time::sleep(std::time::Duration::from_millis(700 * attempt as u64)).await;
+                    tokio::time::sleep(Duration::from_millis(700 * attempt as u64)).await;
                 }
             }
         }
@@ -682,107 +995,197 @@ async fn download_episode(
     ep: u32,
     title: &str,
     folder: &Path,
+    generation: u64,
 ) -> Result<(), String> {
-    // 与播放共用同一套取地址逻辑（新接口的 streams 字段会回填到 video_url）
     let state = app.state::<Api>();
-    let play = crate::api::play_info(state.inner(), video_id, ep).await?;
-
-    let video_url = play
-        .get("video_url")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "暂无播放地址".to_string())?;
-
-    let pl = fetch_playlist(video_url).await?;
-    if pl.segments.is_empty() {
-        return Err("播放列表没有分片".into());
+    let mut plan = resolve_plan(app, state.inner(), task_id, video_id, ep).await?;
+    // 解析过程中用户可能已经切了线路：这份元数据属于旧线路，直接放弃
+    if base_generation() != generation {
+        return Err(LINE_CHANGED.into());
     }
 
+    let total = plan.segments.len();
     // 文件名与目录都使用清洗后的剧名，避免标题里的 / : 等字符导致写盘失败
     let safe_title = sanitize(title);
     let file_name = format!("{safe_title}_第{ep}集.mp4");
     let file_path = folder.join(&file_name);
     let tmp_path = folder.join(format!(".{file_name}.tmp"));
 
-    // fMP4 的 init segment 先取完再建临时文件，避免失败时留下垃圾文件
-    let init_bytes = match pl.init_url.as_deref() {
-        Some(url) => Some(fetch_bytes(url).await?.1),
-        None => None,
-    };
-
-    let total = pl.segments.len() as u32;
-    report_progress(app, task_id, ep, 0, total);
-
     let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-    if let Some(bytes) = init_bytes {
-        if let Err(e) = std::io::Write::write_all(&mut file, &bytes) {
+    if let Some(bytes) = plan.init.as_ref() {
+        if let Err(e) = file.write_all(bytes) {
             drop(file);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e.to_string());
         }
     }
+    report_progress(app, task_id, ep, 0, total as u32);
 
-    let outcome: Result<(), String> = async {
-        // 分片并发下载：串行逐片是整集下载慢的主因，这里开 8 路并发、按播放顺序落盘
-        const MAX_CONCURRENCY: usize = 8;
-        let mut pending: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
-        let mut tasks = tokio::task::JoinSet::new();
-        let mut next_spawn = 0usize;
-        let mut next_write = 0usize;
-        let seg_total = pl.segments.len();
+    // 自适应并发：慢线路/代理会限制同时连接数，固定 8 路会把每一路都拖过超时线
+    let mut window = CONCURRENCY_START;
+    let mut ok_streak = 0usize;
+    let mut fail_streak = 0usize;
+    let mut pending: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut inflight: tokio::task::JoinSet<(usize, Result<Vec<u8>, String>)> =
+        tokio::task::JoinSet::new();
+    let mut next_spawn = 0usize;
+    let mut next_write = 0usize;
+    let mut retry_queue: VecDeque<usize> = VecDeque::new();
+    let mut tries: HashMap<usize, u8> = HashMap::new();
+    let mut refreshes = 0usize;
+    let mut last_err = String::from("分片下载失败");
 
-        while next_write < seg_total {
-            if cancel_requested(task_id) {
-                tasks.abort_all();
-                return Err(CANCELED.into());
-            }
+    let outcome: Result<(), String> = 'dl: loop {
+        if next_write >= total {
+            break Ok(());
+        }
+        if cancel_requested(task_id) {
+            inflight.abort_all();
+            break Err(CANCELED.into());
+        }
+        if base_generation() != generation {
+            inflight.abort_all();
+            break Err(LINE_CHANGED.into());
+        }
 
-            // 补满并发窗口
-            while next_spawn < seg_total && tasks.len() < MAX_CONCURRENCY {
-                let seg = &pl.segments[next_spawn];
-                let url = seg.url.clone();
-                let seq = seg.seq;
-                let key = pl.key.clone();
-                let iv = pl.iv;
+        while inflight.len() < window {
+            // 失败的分片优先重排，其次才是顺序补新分片；领先量受限，避免卡住时内存暴涨
+            let index = if let Some(index) = retry_queue.pop_front() {
+                index
+            } else if next_spawn < total && next_spawn < next_write + LOOKAHEAD_MAX.max(window * 2) {
                 let index = next_spawn;
-                tasks.spawn(async move {
-                    let (_, bytes) = fetch_bytes(&url).await?;
-                    // AES-128-CBC 按分片独立解密，可安全并发
-                    let data = if let Some(key) = key {
-                        let iv = iv.unwrap_or_else(|| seq_iv(seq));
-                        aes128_cbc_decrypt(&key, &iv, &bytes)
-                    } else {
-                        bytes
-                    };
-                    Ok::<(usize, Vec<u8>), String>((index, data))
-                });
                 next_spawn += 1;
-            }
+                index
+            } else {
+                break;
+            };
 
-            // 等待任意分片完成；只有轮到顺序号时才写盘，保证输出文件顺序正确
-            let Some(joined) = tasks.join_next().await else { break };
-            let (index, data) = joined.map_err(|e| format!("分片下载失败：{e}"))??;
-            pending.insert(index, data);
-            while let Some(data) = pending.remove(&next_write) {
-                std::io::Write::write_all(&mut file, &data).map_err(|e| e.to_string())?;
-                next_write += 1;
+            let segment = &plan.segments[index];
+            let url = segment.url.clone();
+            let key = segment
+                .key_url
+                .as_ref()
+                .and_then(|k| plan.keys.get(k))
+                .cloned();
+            let iv = segment.iv.unwrap_or_else(|| seq_iv(segment.seq));
+            inflight.spawn(async move {
+                let mut last = String::from("分片下载失败");
+                for attempt in 1..=SEG_ATTEMPTS {
+                    match fetch_media(&url, SEG_TIMEOUT).await {
+                        Ok((_, bytes)) => {
+                            // AES-128-CBC 按分片独立解密，可安全并发
+                            let data = match key.as_deref() {
+                                Some(k) => aes128_cbc_decrypt(k, &iv, &bytes),
+                                None => bytes,
+                            };
+                            return (index, Ok(data));
+                        }
+                        Err(e) => {
+                            last = e;
+                            if attempt < SEG_ATTEMPTS {
+                                tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                            }
+                        }
+                    }
+                }
+                (index, Err(last))
+            });
+        }
 
-                // 进度事件按批上报，避免每个分片都推整份任务列表
-                if next_write == seg_total || next_write % 8 == 0 {
-                    report_progress(app, task_id, ep, next_write as u32, total);
+        let Some(joined) = inflight.join_next().await else {
+            break Err(last_err);
+        };
+
+        match joined {
+            Ok((index, Ok(data))) => {
+                pending.insert(index, data);
+                ok_streak += 1;
+                fail_streak = 0;
+                // 连续成功后慢慢加回并发（上限 4），在慢线路上也不会把带宽吃干
+                if ok_streak >= 6 && window < CONCURRENCY_MAX {
+                    window += 1;
+                    ok_streak = 0;
                 }
             }
+            Ok((index, Err(e))) => {
+                window = (window / 2).max(1);
+                ok_streak = 0;
+                fail_streak += 1;
+                last_err = format!("第 {}/{} 个分片下载失败：{}", index + 1, total, e);
+                crate::playback_log::record(
+                    "download.segment_failed",
+                    json!({
+                        "task": task_id,
+                        "ep": ep,
+                        "index": index,
+                        "total": total,
+                        "window": window,
+                        "error_kind": crate::playback_log::error_kind(&e),
+                    }),
+                );
+                let count = {
+                    let count = tries.entry(index).or_insert(0);
+                    *count += 1;
+                    *count
+                };
+                if count <= 1 {
+                    // 先降低并发，再用同一地址试一次
+                    retry_queue.push_back(index);
+                } else if refreshes < REFRESH_LIMIT {
+                    // 签名过期 / CDN 节点异常：按当前线路重新走一遍取地址流程拿新元数据
+                    refreshes += 1;
+                    match resolve_plan(app, state.inner(), task_id, video_id, ep).await {
+                        Ok(fresh) if fresh.segments.len() == total && fresh.init == plan.init => {
+                            plan = fresh;
+                            tries.remove(&index);
+                            fail_streak = 0;
+                            retry_queue.push_back(index);
+                            set_task_error(
+                                task_id,
+                                format!("第 {ep} 集下载地址已刷新（{refreshes}/{REFRESH_LIMIT}），继续下载…"),
+                            );
+                            emit_tasks(app);
+                        }
+                        Ok(_) => {
+                            break 'dl Err(format!("{last_err}（播放列表已变化，需要重新下载该集）"));
+                        }
+                        Err(err) => {
+                            break 'dl Err(format!("{last_err}（刷新下载地址失败：{err}）"));
+                        }
+                    }
+                } else {
+                    break 'dl Err(last_err);
+                }
+                // 一开始就连续失败说明这条链路根本不通，别在这里耗到集级重试
+                if fail_streak >= 3 && next_write == 0 {
+                    break 'dl Err(format!("{last_err}（连续失败，已停止该集）"));
+                }
+            }
+            Err(e) => {
+                window = (window / 2).max(1);
+                last_err = format!("分片任务异常：{e}");
+            }
         }
-        report_progress(app, task_id, ep, total, total);
-        Ok(())
-    }
-    .await;
+
+        // 等待任意分片完成；只有轮到顺序号时才写盘，保证输出文件顺序正确
+        while let Some(data) = pending.remove(&next_write) {
+            if let Err(e) = file.write_all(&data) {
+                break 'dl Err(e.to_string());
+            }
+            next_write += 1;
+            // 进度事件按批上报，避免每个分片都推整份任务列表
+            if next_write == total || next_write % 8 == 0 {
+                report_progress(app, task_id, ep, next_write as u32, total as u32);
+            }
+        }
+    };
 
     drop(file);
     if let Err(e) = outcome {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
+    report_progress(app, task_id, ep, total as u32, total as u32);
     std::fs::rename(&tmp_path, &file_path).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -834,12 +1237,17 @@ pub async fn download_list() -> Result<Value, String> {
 }
 
 /// 发起下载：入队而不是直接阻塞执行。同一部剧重复发起会合并集数，不会产生并发任务。
+///
+/// `source_url` / `source_ep` 是播放器当前正在使用的地址与集数：下载会优先沿用它，
+/// 保证「能播放的链路」和「下载用的链路」是同一条；拿不到或已过期时再走接口解析。
 #[tauri::command]
 pub async fn download_series(
     app: AppHandle,
     video_id: i64,
     title: String,
     episodes: Vec<u32>,
+    source_url: Option<String>,
+    source_ep: Option<u32>,
 ) -> Result<Value, String> {
     let mut wanted: Vec<u32> = episodes.into_iter().filter(|ep| *ep > 0).collect();
     wanted.sort_unstable();
@@ -847,6 +1255,16 @@ pub async fn download_series(
     if wanted.is_empty() {
         return Err("请选择要下载的集数".into());
     }
+
+    // 播放地址来自前端：只接受普通 HTTP(S)，并且只对指定集数生效
+    let hint_url = source_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| {
+            (u.starts_with("https://") || u.starts_with("http://"))
+                && u.len() <= 4096
+                && !u.chars().any(char::is_control)
+        });
+    let hint_ep = source_ep.filter(|ep| wanted.contains(ep));
 
     let dir = get_dir(&app);
     let folder = dir.join(sanitize(&title));
@@ -869,6 +1287,11 @@ pub async fn download_series(
         match existing {
             Some(t) => {
                 t.folder = folder.to_string_lossy().to_string();
+                if let (Some(url), Some(ep)) = (hint_url, hint_ep) {
+                    t.source_url = url;
+                    t.source_ep = ep;
+                    t.source_at = now_ts();
+                }
                 for ep in pending {
                     match t.episodes.iter_mut().find(|e| e.ep == ep) {
                         // 正在下载的集数不打断；已完成的不重复加
@@ -924,6 +1347,10 @@ pub async fn download_series(
                     error: String::new(),
                     created_at: now,
                     updated_at: now,
+                    line: String::new(),
+                    source_url: hint_url.unwrap_or_default(),
+                    source_ep: hint_ep.unwrap_or(0),
+                    source_at: now,
                 });
                 id
             }
@@ -1045,4 +1472,114 @@ pub async fn download_episode_retry(app: AppHandle, task_id: u64, ep: u32) -> Re
     emit_tasks(&app);
     ensure_worker(&app);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn master_playlist_picks_highest_bandwidth_variant() {
+        let text = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401e,mp4a.40.2\"\n\
+            low/index.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\n\
+            https://cdn.example/high/index.m3u8?auth_key=1\n";
+        let variants = parse_master_variants("https://cdn.example/v/master.m3u8", text);
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0].0, "https://cdn.example/v/low/index.m3u8");
+        assert_eq!(variants[1].0, "https://cdn.example/high/index.m3u8?auth_key=1");
+        assert_eq!(
+            variants.into_iter().max_by_key(|(_, bw)| *bw).unwrap().0,
+            "https://cdn.example/high/index.m3u8?auth_key=1"
+        );
+    }
+
+    #[test]
+    fn media_playlist_tracks_rotating_keys_and_media_sequence() {
+        let text = "#EXTM3U\n\
+            #EXT-X-MEDIA-SEQUENCE:42\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"k1.bin?auth_key=a,b\",IV=0x000102030405060708090a0b0c0d0e0f\n\
+            #EXTINF:4,\n\
+            seg-1.ts\n\
+            #EXTINF:4,\n\
+            seg-2.ts\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"https://cdn.example/k2.bin\"\n\
+            #EXTINF:4,\n\
+            https://cdn.example/seg-3.ts\n\
+            #EXT-X-KEY:METHOD=NONE\n\
+            #EXTINF:4,\n\
+            seg-4.ts\n";
+        let playlist = parse_media_playlist("https://cdn.example/v/a.m3u8", text).unwrap();
+        assert_eq!(playlist.segments.len(), 4);
+        assert_eq!(playlist.key_urls.len(), 2);
+        // 第一段的相对 Key 地址要绝对化，且引号内的逗号不能被切断
+        assert_eq!(
+            playlist.segments[0].key_url.as_deref(),
+            Some("https://cdn.example/v/k1.bin?auth_key=a,b")
+        );
+        assert_eq!(
+            playlist.segments[0].iv,
+            parse_hex_iv("000102030405060708090a0b0c0d0e0f")
+        );
+        // 媒体序号从 #EXT-X-MEDIA-SEQUENCE 起算（默认 IV 依赖它）
+        assert_eq!(playlist.segments[0].seq, 42);
+        assert_eq!(playlist.segments[1].seq, 43);
+        // IV 属性作用于该 Key 之后的所有分片（RFC 8216），第二段沿用同一个 IV
+        assert_eq!(playlist.segments[1].iv, playlist.segments[0].iv);
+        // 换 Key 且没写 IV ⇒ 用该分片的序号派生 IV
+        assert_eq!(playlist.segments[2].iv, None);
+        assert_eq!(playlist.segments[2].key_url.as_deref(), Some("https://cdn.example/k2.bin"));
+        // METHOD=NONE 之后的分片不再加密
+        assert_eq!(playlist.segments[3].key_url, None);
+        assert_eq!(
+            playlist.segments[2].url,
+            "https://cdn.example/seg-3.ts"
+        );
+    }
+
+    #[test]
+    fn non_hls_response_is_rejected_instead_of_treated_as_segments() {
+        let err = parse_media_playlist("https://cdn.example/a.m3u8", "<html>403 forbidden</html>")
+            .unwrap_err();
+        assert!(err.contains("不是 HLS"));
+    }
+
+    #[test]
+    fn encrypted_variants_other_than_aes128_are_reported() {
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k.bin\"\nseg.ts\n";
+        let err = parse_media_playlist("https://cdn.example/a.m3u8", text).unwrap_err();
+        assert!(err.contains("SAMPLE-AES"));
+    }
+
+    #[test]
+    fn aes_cbc_roundtrip_matches_hls_semantics() {
+        use aes::cipher::{BlockEncrypt, KeyInit};
+
+        let key = [7u8; 16];
+        let iv = seq_iv(3);
+        let plain = b"segment-payload-0123456789".to_vec();
+        let mut buf = plain.clone();
+        let pad = 16 - plain.len() % 16;
+        buf.extend(std::iter::repeat_n(pad as u8, pad));
+
+        let cipher = aes::Aes128::new_from_slice(&key).unwrap();
+        let mut prev = iv;
+        let mut encrypted = Vec::new();
+        for chunk in buf.chunks(16) {
+            let mut block = [0u8; 16];
+            block.copy_from_slice(chunk);
+            for i in 0..16 {
+                block[i] ^= prev[i];
+            }
+            cipher.encrypt_block((&mut block).into());
+            encrypted.extend_from_slice(&block);
+            prev = block;
+        }
+
+        assert_eq!(aes128_cbc_decrypt(&key, &iv, &encrypted), plain);
+        // 序号 IV 是大端放在最后 8 字节
+        assert_eq!(seq_iv(1)[15], 1);
+        assert_eq!(seq_iv(1)[7], 0);
+    }
 }

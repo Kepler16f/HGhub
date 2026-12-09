@@ -122,6 +122,8 @@ export const api = {
   lineState: () => call<LineState>("line_state"),
   lineSet: (url: string) => call<string>("line_set", { url }),
   lineMirrors: () => call<LineMirrors>("line_mirrors"),
+  /** 可达性探测：后端每测完一条会推 `line://probe` 事件（见 lineStore.ts），
+   *  返回值是完整数组，事件不可用时兜底。 */
   lineProbe: (urls: string[]) => call<LineProbe[]>("line_probe", { urls }),
 
   /* 更新检查：对比 GitHub Release 的 tag */
@@ -138,9 +140,22 @@ export const api = {
   downloadPermissionRequest: () => call<void>("download_permission_request"),
   /** 下载任务列表（下载管理页 + 全局进度） */
   downloadList: () => call<{ tasks: unknown[] }>("download_list"),
-  /** 发起下载：入队；同一部剧重复发起会合并集数 */
-  downloadSeries: (videoId: number, title: string, episodes: number[]) =>
-    call<{ id: number | null; already?: boolean }>("download_series", { videoId, title, episodes }),
+  /** 发起下载：入队；同一部剧重复发起会合并集数。
+   *  source 传入播放器当前正在使用的地址与集数，下载会优先沿用它（同一条链路），
+   *  拿不到或已过期时后端再按当前线路重新解析。 */
+  downloadSeries: (
+    videoId: number,
+    title: string,
+    episodes: number[],
+    source?: { url?: string; ep?: number },
+  ) =>
+    call<{ id: number | null; already?: boolean }>("download_series", {
+      videoId,
+      title,
+      episodes,
+      sourceUrl: source?.url || null,
+      sourceEp: source?.ep ?? null,
+    }),
   /** 暂停当前正在下载的任务（兼容旧入口） */
   downloadCancel: () => call<void>("download_cancel"),
   downloadTaskPause: (taskId: number) => call<void>("download_task_pause", { taskId }),
@@ -169,7 +184,15 @@ export type UpdateInfo = {
 export type LineItem = { name?: string; url: string; host?: string };
 export type LineState = { base: string; default: string; fixed: LineItem[] };
 export type LineMirrors = { source: string; script?: string; items: LineItem[] };
-export type LineProbe = { url: string; ok: boolean; status?: number; ms: number; kbps?: number; error?: string };
+/** 单条线路的测速结果。`ms` 是接口握手延迟，`kbps` 是真实拉流吞吐（可能测不出）。 */
+export type LineProbe = {
+  url: string;
+  ok: boolean;
+  status?: number | null;
+  ms: number;
+  kbps?: number | null;
+  error?: string;
+};
 
 /** `https://a.b/c` → `a.b`（线路展示用） */
 export const hostOf = (url: string) => {
