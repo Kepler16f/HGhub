@@ -79,6 +79,7 @@ pub fn run() {
                 // 上次选择的线路（设置 → 线路）在启动时恢复
                 net::bind_base(&dir);
                 playback_log::bind(&dir);
+                download::bind(app.handle());
                 let state: tauri::State<Api> = app.state();
                 state.session.bind(dir);
             }
@@ -193,8 +194,12 @@ pub fn run() {
             download::download_done_episodes,
             download::download_permission_check,
             download::download_permission_request,
+            download::download_list,
             download::download_series,
             download::download_cancel,
+            download::download_task_pause,
+            download::download_task_resume,
+            download::download_task_remove,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

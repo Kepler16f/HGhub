@@ -10,7 +10,7 @@ import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
 import { ArticlePanel, CommentsPanel, DownloadPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
-import { loadDownloadInfo, startDownload, cancelDownload, useDownloadState, resetDownload } from "../downloadStore";
+import { loadDownloadInfo, startDownload, pauseCurrentTask, useDownloadTasks, taskDoneCount } from "../downloadStore";
 import {
   IBack, IBoltF, IDownload, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
@@ -108,7 +108,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   }, [paused]);
   const [fullscreen, setFullscreen] = useState(false);
   const [heartBurst, setHeartBurst] = useState(0);
-  const dl = useDownloadState();
+  /* 下载任务：运行中的任务用于进度浮层；当前剧集已在队列中时隐藏下载入口避免重复触发 */
+  const dlTasks = useDownloadTasks();
+  const dlRunning = dlTasks.find((t) => t.status === "downloading");
   /* —— 移动端手势 & 竖屏横片缩放 —— */
   const [holdSpeed, setHoldSpeed] = useState(false);
   const [speedLock, setSpeedLock] = useState(false);
@@ -199,6 +201,11 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const posterUrl = cover(meta.cover, 900);
   const hasVideo = kind === "video" || !!post?.video_url;
   const articleHtml = kind === "post" && !hasVideo ? (post?.content || "") : "";
+  /* 当前剧集已在下载队列（下载中/排队中）时隐藏下载入口，避免重复触发 */
+  const dlBusyForTitle = dlTasks.some(
+    (t) => (t.video_id === curId || (!!meta.title && t.title === meta.title))
+      && (t.status === "downloading" || t.status === "queued"),
+  );
 
   /* 分享：复制播放链接 */
   const shareLink = () => {
@@ -251,13 +258,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [curId, meta.title]);
 
-  /* 下载面板确认：只提交选中的集数（已下载集数不会出现在可选列表） */
+  /* 下载面板确认：只提交选中的集数（已下载/已在队列中的集数不会出现在可选列表） */
   const confirmDownload = (eps: number[]) => {
     const title = meta.title;
     setDlPicker(null);
     if (!eps.length) return;
     startDownload(curId, title, eps)
-      .then(() => toast(`已开始下载「${title}」`, "ok"))
+      .then((queued) => toast(queued ? `已加入下载队列「${title}」` : "所选集数均已下载", queued ? "ok" : "info"))
       .catch((e) => toast((e as Error).message || "下载失败", "info"));
   };
 
@@ -1187,8 +1194,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     <ICommentF size={26} className="hg-ink hg-ov-shadow" />
                     <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">评论</span>
                   </button>
-                  {/* 下载入口：移动端与桌面端保持一致，正在下载时隐藏避免重复触发 */}
-                  {kind === "video" && !dl.active && (
+                  {/* 下载入口：移动端与桌面端保持一致，本剧已在队列中时隐藏避免重复触发 */}
+                  {kind === "video" && !dlBusyForTitle && (
                     <button onClick={openDownloadPicker} className="flex flex-col items-center gap-1 pressable" aria-label="下载">
                       <IDownload size={24} className="hg-ink hg-ov-shadow" />
                       <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">下载</span>
@@ -1242,7 +1249,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       <span className="text-[10.5px] text-white/90">选集</span>
                     </button>
 
-                    {kind === "video" && !dl.active && (
+                    {kind === "video" && !dlBusyForTitle && (
                       <button onClick={openDownloadPicker} className="flex flex-col items-center gap-1 pressable">
                         <IDownload size={24} className="text-white tsh" />
                         <span className="text-[10.5px] text-white/90">下载</span>
@@ -1458,23 +1465,17 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       )}
       {controlsLocked && <PlaybackLock active={active} onUnlock={() => { setControlsLocked(false); wake(); }} />}
 
-      {/* 下载进度浮层 */}
-      {dl.active && (
+      {/* 下载进度浮层：展示队列里正在执行的任务 */}
+      {dlRunning && (
         <div className="absolute left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 hg-chip-strong elev-2"
-          style={{ bottom: "calc(var(--sab, 0px + 80px)" }}>
-          <span className="w-4 h-4 spinner" />
-          <span className="text-[11px] font-semibold tabular-nums whitespace-nowrap">
-            下载中 第{dl.ep}集 / 共{dl.epTotal}集
-          </span>
-          {dl.segmentTotal > 0 && <span className="text-[10px] text-mut tabular-nums">分片 {dl.segment}/{dl.segmentTotal}</span>}
-          <button onClick={() => cancelDownload()} className="text-[11px] text-danger pressable ml-1">取消</button>
-        </div>
-      )}
-      {dl.status === "all_done" && (
-        <div className="absolute left-1/2 -translate-x-1/2 z-50 hg-chip-strong elev-2 flex items-center gap-2"
           style={{ bottom: "calc(var(--sab, 0px) + 80px)" }}>
-          <span className="text-[11px] font-semibold">下载完成</span>
-          <button onClick={() => { resetDownload(); }} className="text-[11px] text-primary pressable">知道了</button>
+          <span className="w-4 h-4 spinner" />
+          <span className="text-[11px] font-semibold tabular-nums whitespace-nowrap max-w-[46vw] truncate">
+            下载中「{dlRunning.title}」第{dlRunning.current_ep}集 · {taskDoneCount(dlRunning)}/{dlRunning.episodes.length}集
+          </span>
+          {dlRunning.segment_total > 0 && <span className="text-[10px] text-mut tabular-nums">分片 {dlRunning.segment}/{dlRunning.segment_total}</span>}
+          <button onClick={() => pauseCurrentTask().catch(() => {})} className="text-[11px] text-danger pressable ml-1">暂停</button>
+          <button onClick={() => store.push({ kind: "downloads" })} className="text-[11px] text-primary pressable">管理</button>
         </div>
       )}
 

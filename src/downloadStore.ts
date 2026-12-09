@@ -1,40 +1,44 @@
-/* 下载状态：监听 Rust 侧 download://progress 事件，跨页面共享进度。
- * 桌面端与移动端共用同一份状态；Feed 的「下载本剧」按钮和设置页的目录配置都订阅它。 */
+/* 下载状态：监听 Rust 侧 download://tasks 事件，跨页面共享任务列表与进度。
+ * 下载任务由 Rust 队列统一串行执行；这里只负责订阅快照和提交管理操作。
+ * 注意：必须在应用启动时调用 initDownloadStore()（见 main.tsx），否则收不到进度。 */
 import { useSyncExternalStore } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api } from "./api";
 
-export type DownloadState = {
-  active: boolean;
-  status: "idle" | "downloading" | "done" | "error" | "all_done";
-  /** 当前下载的集数 */
+export type DownloadEpisodeStatus = "pending" | "downloading" | "done" | "failed";
+export type DownloadTaskStatus = "queued" | "downloading" | "paused" | "done" | "error";
+
+export type DownloadEpisode = {
   ep: number;
-  epTotal: number;
-  /** 已完成的集数索引（0-based） */
-  epIndex: number;
-  /** 当前集的分片进度 */
-  segment: number;
-  segmentTotal: number;
+  status: DownloadEpisodeStatus;
+  segments: number;
+  segments_total: number;
   error: string;
+};
+
+export type DownloadTask = {
+  id: number;
+  video_id: number;
+  title: string;
   folder: string;
+  status: DownloadTaskStatus;
+  episodes: DownloadEpisode[];
+  /** 当前集及分片进度（仅 downloading 时有意义） */
+  current_ep: number;
+  segment: number;
+  segment_total: number;
+  error: string;
+  created_at: number;
+  updated_at: number;
 };
 
-let state: DownloadState = {
-  active: false,
-  status: "idle",
-  ep: 0,
-  epTotal: 0,
-  epIndex: 0,
-  segment: 0,
-  segmentTotal: 0,
-  error: "",
-  folder: "",
-};
+type Snapshot = { tasks: DownloadTask[]; ready: boolean };
 
+let snapshot: Snapshot = { tasks: [], ready: false };
 const listeners = new Set<() => void>();
 
-function emit(patch: Partial<DownloadState>) {
-  state = { ...state, ...patch };
+function setTasks(tasks: DownloadTask[]) {
+  snapshot = { tasks, ready: true };
   listeners.forEach((fn) => fn());
 }
 
@@ -43,56 +47,77 @@ export function subscribe(fn: () => void) {
   return () => listeners.delete(fn);
 }
 
-export function getDownloadState(): DownloadState {
-  return state;
+const getSnapshot = () => snapshot;
+const getTasks = () => snapshot.tasks;
+
+export function useDownloadTasks(): DownloadTask[] {
+  return useSyncExternalStore(subscribe, getTasks, getTasks);
 }
 
-export function useDownloadState(): DownloadState {
-  return useSyncExternalStore(subscribe, getDownloadState, getDownloadState);
+export function useDownloadReady(): boolean {
+  return useSyncExternalStore(subscribe, () => snapshot.ready, () => snapshot.ready);
 }
 
+export function getDownloadTasks(): DownloadTask[] {
+  return snapshot.tasks;
+}
+
+async function refresh(): Promise<void> {
+  try {
+    const r = await api.downloadList();
+    setTasks((r.tasks as DownloadTask[]) || []);
+  } catch {
+    // 非 Tauri 环境（浏览器预览）或后端异常：保留现有快照
+    if (!snapshot.ready) setTasks([]);
+  }
+}
+
+let initPromise: Promise<void> | null = null;
 let unlisten: UnlistenFn | null = null;
 
-/** 启动时注册一次事件监听。 */
-export async function initDownloadListener() {
-  if (unlisten) return;
-  unlisten = await listen<Record<string, unknown>>("download://progress", (e) => {
-    const p = e.payload;
-    switch (p.status) {
-      case "start":
-        emit({ active: true, status: "downloading", ep: p.ep as number, epTotal: p.ep_total as number, epIndex: p.ep_index as number, segment: 0, segmentTotal: 0, error: "" });
-        break;
-      case "downloading":
-        emit({ ep: p.ep as number, segment: p.segment as number, segmentTotal: p.segment_total as number });
-        break;
-      case "done":
-        emit({ ep: p.ep as number, segment: p.segment as number, segmentTotal: p.segment_total as number });
-        break;
-      case "error":
-        emit({ active: false, status: "error", error: p.error as string });
-        break;
-      case "episode_done":
-        emit({ epIndex: p.ep_index as number });
-        break;
-      case "all_done":
-        emit({ active: false, status: "all_done", folder: p.folder as string });
-        break;
+/** 启动时注册一次事件监听，并拉取一次任务快照。 */
+export function initDownloadStore(): Promise<void> {
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    try {
+      unlisten = await listen<{ tasks?: DownloadTask[] }>("download://tasks", (e) => {
+        setTasks(Array.isArray(e.payload?.tasks) ? e.payload.tasks : []);
+      });
+    } catch {
+      // 浏览器预览没有 Tauri 事件系统，忽略
     }
-  });
+    await refresh();
+  })();
+  return initPromise;
 }
 
-/** 拉取下载面板所需数据：全部集数 + 已下载集数。 */
+/** 手动刷新（下载管理页打开时调用，避免错过事件）。 */
+export async function refreshDownloadTasks(): Promise<void> {
+  await refresh();
+}
+
+function ensureListening() {
+  if (!initPromise) void initDownloadStore();
+}
+
+/** 拉取下载面板所需数据：全部集数 + 已下载/已在队列中的集数。 */
 export async function loadDownloadInfo(videoId: number, title: string): Promise<{ episodes: number[]; done: number[] }> {
   const [detail, done] = await Promise.all([
     api.video(videoId),
     api.downloadDoneEpisodes(title),
   ]);
   const episodes = (detail.episodes || []).map((e) => e.ep_num);
-  return { episodes, done: episodes.length ? done.filter((ep) => episodes.includes(ep)) : done };
+  const inQueue = snapshot.tasks
+    .filter((t) => t.video_id === videoId && t.title === title)
+    .flatMap((t) => t.episodes.filter((e) => e.status !== "failed").map((e) => e.ep));
+  const merged = Array.from(new Set([...done, ...inQueue]));
+  return { episodes, done: episodes.length ? merged.filter((ep) => episodes.includes(ep)) : merged };
 }
 
-/** 发起下载：episodes 为下载面板里选中的集数；不传时回退为整部剧。 */
-export async function startDownload(videoId: number, title: string, episodes?: number[]): Promise<void> {
+/** 发起下载：episodes 为下载面板里选中的集数；不传时回退为整部剧。
+ *  返回是否真的入队（全部已下载时为 false）。 */
+export async function startDownload(videoId: number, title: string, episodes?: number[]): Promise<boolean> {
+  ensureListening();
   let list = episodes ?? [];
   if (!list.length) {
     // 兼容未传集数的旧调用：先拉详情拿全部集数
@@ -100,15 +125,45 @@ export async function startDownload(videoId: number, title: string, episodes?: n
     list = (detail.episodes || []).map((e) => e.ep_num);
   }
   if (!list.length) throw new Error("该剧暂无集数");
-  await api.downloadSeries(videoId, title, list);
+  const res = await api.downloadSeries(videoId, title, list);
+  await refresh();
+  return !!res?.id;
 }
 
-export async function cancelDownload() {
+/** 暂停当前正在下载的任务（播放页浮层用）。 */
+export async function pauseCurrentTask(): Promise<void> {
   await api.downloadCancel();
-  emit({ active: false, status: "idle" });
+  await refresh();
 }
 
-/** 重置状态（下载完成后或取消后调用）。 */
-export function resetDownload() {
-  emit({ active: false, status: "idle", ep: 0, epTotal: 0, epIndex: 0, segment: 0, segmentTotal: 0, error: "", folder: "" });
+export async function pauseTask(taskId: number): Promise<void> {
+  await api.downloadTaskPause(taskId);
+  await refresh();
+}
+
+export async function resumeTask(taskId: number): Promise<void> {
+  await api.downloadTaskResume(taskId);
+  await refresh();
+}
+
+export async function removeTask(taskId: number): Promise<void> {
+  await api.downloadTaskRemove(taskId);
+  await refresh();
+}
+
+/** 任务整体进度（0~100）：已完成集数 + 当前集的分片进度。 */
+export function taskPercent(task: DownloadTask): number {
+  const total = task.episodes.length;
+  if (!total) return 0;
+  const done = task.episodes.filter((e) => e.status === "done").length;
+  const frac = task.status === "downloading" && task.segment_total > 0 ? task.segment / task.segment_total : 0;
+  return Math.min(100, Math.max(0, Math.round(((done + frac) / total) * 100)));
+}
+
+export function taskDoneCount(task: DownloadTask): number {
+  return task.episodes.filter((e) => e.status === "done").length;
+}
+
+export function taskFailedEpisodes(task: DownloadTask): number[] {
+  return task.episodes.filter((e) => e.status === "failed").map((e) => e.ep);
 }

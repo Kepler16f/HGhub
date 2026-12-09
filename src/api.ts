@@ -124,9 +124,17 @@ export const api = {
   /** 安卓端存储权限：首次下载前检查 / 触发申请（桌面端恒为 true） */
   downloadPermissionCheck: () => call<boolean>("download_permission_check"),
   downloadPermissionRequest: () => call<void>("download_permission_request"),
+  /** 下载任务列表（下载管理页 + 全局进度） */
+  downloadList: () => call<{ tasks: unknown[] }>("download_list"),
+  /** 发起下载：入队；同一部剧重复发起会合并集数 */
   downloadSeries: (videoId: number, title: string, episodes: number[]) =>
-    call<void>("download_series", { videoId, title, episodes }),
+    call<{ id: number | null; already?: boolean }>("download_series", { videoId, title, episodes }),
+  /** 暂停当前正在下载的任务（兼容旧入口） */
   downloadCancel: () => call<void>("download_cancel"),
+  downloadTaskPause: (taskId: number) => call<void>("download_task_pause", { taskId }),
+  /** 继续 / 重试任务（失败集数会重新排队） */
+  downloadTaskResume: (taskId: number) => call<void>("download_task_resume", { taskId }),
+  downloadTaskRemove: (taskId: number) => call<void>("download_task_remove", { taskId }),
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */

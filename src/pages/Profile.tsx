@@ -3,12 +3,16 @@ import { api, APP_VERSION, fmt, fmtTime, isMobile, platform } from "../api";
 import type { Detail } from "../types";
 import { useStore } from "../store";
 import { Avatar, Empty, Img } from "../components/ui";
-import { IChevR, IClock, ILogout, ISettings, IStar, IUser } from "../icons";
+import { useDownloadTasks } from "../downloadStore";
+import { IChevR, IClock, IDownload, ILogout, ISettings, IStar, IUser } from "../icons";
 
 /* 我的：结构固定（资料卡 + 我的收藏 / 观看历史）。
    收藏与观看记录都存在本地，所以未登录也照常展示；未登录时资料卡本身就是登录入口。 */
 export default function Profile({ wide }: { wide: boolean }) {
   const { user, setLoginOpen, logout, history, favs, clearHistory, push } = useStore();
+  const downloads = useDownloadTasks();
+  const dlActive = downloads.filter((t) => t.status === "downloading" || t.status === "queued").length;
+  const dlDone = downloads.filter((t) => t.status === "done").length;
   const [tab, setTab] = useState<"fav" | "history">("fav");
   const [cards, setCards] = useState<Detail[]>([]);
   const [loading, setLoading] = useState(false);
@@ -78,6 +82,24 @@ export default function Profile({ wide }: { wide: boolean }) {
             </span>
           </button>
         )}
+
+        {/* 下载管理：查看离线缓存的队列进度、失败重试与保存位置 */}
+        <button onClick={() => push({ kind: "downloads" })}
+          className="w-full mt-3 text-left rounded-(--r-lg) bg-s1 p-3.5 elev-1 flex items-center gap-3 pressable">
+          <span className="w-9 h-9 rounded-full bg-s3 flex items-center justify-center text-primary"><IDownload size={17} /></span>
+          <div className="flex-1 min-w-0">
+            <div className="text-[13px] font-semibold text-on">下载管理</div>
+            <div className="text-[10.5px] text-mut mt-0.5 truncate">
+              {dlActive > 0
+                ? `${dlActive} 个任务进行中 · 已完成 ${dlDone} 个`
+                : downloads.length > 0
+                  ? `共 ${downloads.length} 个任务 · 已完成 ${dlDone} 个`
+                  : "查看下载进度与保存位置"}
+            </div>
+          </div>
+          {dlActive > 0 && <span className="w-4 h-4 spinner shrink-0" />}
+          <IChevR size={15} className="text-mut" />
+        </button>
 
         {/* 我的内容 */}
         <div className="flex bg-s3 rounded-(--r-ctl) p-1 mt-4">
