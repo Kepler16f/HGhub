@@ -147,6 +147,8 @@ export const api = {
   /** 继续 / 重试任务（失败集数会重新排队） */
   downloadTaskResume: (taskId: number) => call<void>("download_task_resume", { taskId }),
   downloadTaskRemove: (taskId: number) => call<void>("download_task_remove", { taskId }),
+  /** 单集重试：把指定集重新放回下载队列 */
+  downloadEpisodeRetry: (taskId: number, ep: number) => call<void>("download_episode_retry", { taskId, ep }),
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */

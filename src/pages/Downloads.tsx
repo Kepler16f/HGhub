@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../store";
 import { Empty } from "../components/ui";
 import {
-  pauseTask, refreshDownloadTasks, removeTask, resumeTask, taskDoneCount, taskFailedEpisodes, taskPercent,
-  useDownloadTasks, type DownloadTask, type DownloadTaskStatus,
+  pauseTask, refreshDownloadTasks, removeTask, resumeTask, retryEpisode, taskDoneCount, taskFailedEpisodes, taskPercent,
+  useDownloadTasks, type DownloadEpisodeStatus, type DownloadTask, type DownloadTaskStatus,
 } from "../downloadStore";
-import { IBack, IDownload, IPauseF, IPlayF, IRefresh, ITrash } from "../icons";
+import { IBack, ICheck, IChevronDown, IChevronUp, IDownload, IPauseF, IPlayF, IRefresh, ITrash } from "../icons";
 
 const STATUS_META: Record<DownloadTaskStatus, { label: string; cls: string }> = {
   queued: { label: "排队中", cls: "text-cyan bg-cyan/10" },
@@ -23,16 +23,32 @@ const STATUS_ORDER: Record<DownloadTaskStatus, number> = {
   done: 4,
 };
 
-/* 下载管理：查看队列进度、暂停/继续、重试失败集数、移除记录。
+const EPISODE_META: Record<DownloadEpisodeStatus, { label: string; cls: string }> = {
+  pending: { label: "等待中", cls: "text-dim" },
+  downloading: { label: "下载中", cls: "text-primary" },
+  done: { label: "已完成", cls: "text-mint" },
+  failed: { label: "失败", cls: "text-danger" },
+};
+
+/* 下载管理：查看队列进度、逐集展开、暂停/继续、单集重试、移除记录。
    入口：我的 → 下载管理 */
 export default function Downloads({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { toast } = useStore();
   const tasks = useDownloadTasks();
   const [pending, setPending] = useState<string | null>(null);
+  /* 展开的任务 id 集合：首次加载时自动展开下载中 / 有失败的任务 */
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const seeded = useRef(false);
 
   useEffect(() => {
     void refreshDownloadTasks();
   }, []);
+
+  useEffect(() => {
+    if (seeded.current || !tasks.length) return;
+    seeded.current = true;
+    setExpanded(new Set(tasks.filter((t) => t.status === "downloading" || t.status === "error").map((t) => t.id)));
+  }, [tasks]);
 
   const ordered = useMemo(
     () => [...tasks].sort((a, b) => (STATUS_ORDER[a.status] - STATUS_ORDER[b.status]) || (b.updated_at - a.updated_at)),
@@ -40,6 +56,13 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
   );
   const active = tasks.filter((t) => t.status === "downloading" || t.status === "queued").length;
   const finished = tasks.filter((t) => t.status === "done").length;
+
+  const toggleExpanded = (id: number) => setExpanded((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  });
 
   const run = async (key: string, action: () => Promise<void>, failMsg: string) => {
     if (pending) return;
@@ -107,22 +130,30 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
             const done = taskDoneCount(task);
             const total = task.episodes.length;
             const failed = taskFailedEpisodes(task);
+            const retries = task.episodes.reduce((sum, e) => sum + (e.attempts || 0), 0);
             const pct = taskPercent(task);
             const meta = STATUS_META[task.status] || STATUS_META.paused;
             const downloading = task.status === "downloading";
+            const open = expanded.has(task.id);
+            const episodes = [...task.episodes].sort((a, b) => a.ep - b.ep);
             return (
               <div key={task.id} className="rounded-(--r-md) bg-s2 p-3.5 mb-3">
                 <div className="flex items-center gap-2.5">
                   <span className={`w-8 h-8 rounded-full bg-s3 flex items-center justify-center ${downloading ? "text-primary" : "text-mut"}`}>
                     {downloading ? <span className="w-4 h-4 spinner" /> : <IDownload size={15} />}
                   </span>
-                  <div className="flex-1 min-w-0">
+                  <button onClick={() => toggleExpanded(task.id)} aria-expanded={open}
+                    className="flex-1 min-w-0 text-left pressable">
                     <div className="text-[13px] font-semibold text-on truncate">{task.title || `视频 ${task.video_id}`}</div>
                     <div className="text-[10.5px] text-mut mt-0.5 truncate">
                       {done}/{total} 集 · {pct}%{failed.length ? ` · ${failed.length} 集失败` : ""}
                     </div>
-                  </div>
+                  </button>
                   <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-semibold ${meta.cls}`}>{meta.label}</span>
+                  <button aria-label={open ? "收起集数" : "展开集数"} aria-expanded={open} onClick={() => toggleExpanded(task.id)}
+                    className="shrink-0 w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-mut pressable">
+                    {open ? <IChevronUp size={13} /> : <IChevronDown size={13} />}
+                  </button>
                 </div>
 
                 <div className="h-1.5 rounded-full bg-s3 mt-3 overflow-hidden">
@@ -136,8 +167,13 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
                       {task.segment_total > 0 ? ` · 分片 ${task.segment}/${task.segment_total}` : ""}
                     </div>
                   )}
+                  {downloading && task.error && (
+                    <div className="text-danger/90 mt-0.5 break-all">{task.error}</div>
+                  )}
                   {failed.length > 0 && (
-                    <div className="text-danger/90 mt-0.5 break-all">失败：第 {failed.join("、")} 集</div>
+                    <div className="text-danger/90 mt-0.5 break-all">
+                      失败：第 {failed.join("、")} 集{retries > 0 ? `（累计重试 ${retries} 次）` : ""}
+                    </div>
                   )}
                   {task.error && task.status === "error" && (
                     <div className="text-danger/90 mt-0.5 break-all">{task.error}</div>
@@ -145,14 +181,62 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
                   <div className="mt-0.5 break-all">保存到 {task.folder}</div>
                 </div>
 
-                <div className="flex items-center gap-2 mt-3">
+                <div className="flex items-center flex-wrap gap-2 mt-3">
                   {act(task)}
+                  <button disabled={!!pending} onClick={() => toggleExpanded(task.id)}
+                    className="inline-flex items-center gap-1 h-8 px-3 rounded-(--r-ctl) bg-s3 text-[11.5px] text-primary pressable disabled:opacity-50">
+                    {open ? <IChevronUp size={12} /> : <IChevronDown size={12} />}
+                    {open ? "收起集数" : `展开集数（${total}）`}
+                  </button>
                   <button disabled={!!pending}
                     onClick={() => run(`remove:${task.id}`, () => removeTask(task.id).then(() => toast("已移除下载记录（本地文件保留）", "info")), "移除失败")}
                     className="inline-flex items-center gap-1 h-8 px-3 rounded-(--r-ctl) bg-s3 text-[11.5px] text-mut pressable disabled:opacity-50">
                     <ITrash size={12} />移除记录
                   </button>
                 </div>
+
+                {open && (
+                  <div className="mt-3">
+                    <div className="flex items-center justify-between px-1 pb-1.5 text-[10px] text-dim">
+                      <span>共 {total} 集 · 按集数顺序下载</span>
+                      <span>{done} 集已完成{failed.length ? ` · ${failed.length} 集失败` : ""}</span>
+                    </div>
+                    <div className="rounded-(--r-sm) bg-s3/40 divide-y divide-s3 max-h-[320px] scroll-y">
+                      {episodes.map((e) => {
+                        const em = EPISODE_META[e.status] || EPISODE_META.pending;
+                        return (
+                          <div key={e.ep} className="flex items-center gap-2 px-2.5 py-2">
+                            <span className="w-[52px] shrink-0 text-[11.5px] font-semibold text-on/85 tabular-nums">第{e.ep}集</span>
+                            <span className={`w-[42px] shrink-0 text-[10px] font-semibold ${em.cls}`}>{em.label}</span>
+                            <div className="flex-1 min-w-0 text-[10px] leading-tight">
+                              {e.status === "downloading" ? (
+                                <span className="text-primary tabular-nums">
+                                  {e.segments_total > 0 ? `分片 ${e.segments}/${e.segments_total}` : "正在获取播放列表…"}
+                                </span>
+                              ) : e.status === "failed" ? (
+                                <span className="text-danger/85 block truncate" title={e.error}>
+                                  {e.error || "下载失败"}{e.attempts > 0 ? ` · 已重试 ${e.attempts} 次` : ""}
+                                </span>
+                              ) : e.status === "done" ? (
+                                <span className="text-mint/90">已保存到本地</span>
+                              ) : (
+                                <span className="text-dim">等待下载</span>
+                              )}
+                            </div>
+                            {e.status === "failed" && (
+                              <button disabled={!!pending}
+                                onClick={() => run(`ep:${task.id}:${e.ep}`, () => retryEpisode(task.id, e.ep), "重试失败")}
+                                className="shrink-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-(--r-ctl) bg-s3 text-[10.5px] text-primary pressable disabled:opacity-50">
+                                <IRefresh size={11} />重试
+                              </button>
+                            )}
+                            {e.status === "done" && <ICheck size={13} className="shrink-0 text-mint/80" />}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             );
           }) : (
@@ -161,7 +245,7 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
           )}
           {ordered.length > 0 && (
             <div className="text-center text-[10px] text-dim mt-4">
-              下载目录可在 设置 → 下载 中修改；「移除记录」不会删除已下载的文件
+              点剧集卡片可展开查看每一集状态；失败的集可单独重试。下载目录可在 设置 → 下载 中修改。
             </div>
           )}
         </div>

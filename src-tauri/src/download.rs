@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager as TauriManager};
 
 const CANCELED: &str = "已取消";
-/// 单集下载失败后的最大尝试次数（每次失败会重新拉播放列表和全部分片）。
-const MAX_ATTEMPTS: u32 = 3;
+/// 单集每次下载（自动或手动重试）最多尝试的次数（每次失败会重新拉播放列表和全部分片）。
+const MAX_ATTEMPTS: u32 = 5;
 
 fn now_ts() -> u64 {
     SystemTime::now()
@@ -41,6 +41,9 @@ pub struct EpisodeState {
     pub segments: u32,
     #[serde(default)]
     pub segments_total: u32,
+    /// 累计失败重试次数（自动 + 手动），用于下载管理页展示
+    #[serde(default)]
+    pub attempts: u32,
     #[serde(default)]
     pub error: String,
 }
@@ -136,8 +139,11 @@ pub fn bind(app: &AppHandle) {
                     for e in &mut t.episodes {
                         if e.status == "downloading" {
                             e.status = "pending".into();
+                            e.segments = 0;
                         }
                     }
+                    // 始终按集数升序保存，队列按顺序逐集下载
+                    t.episodes.sort_by_key(|e| e.ep);
                     t.current_ep = 0;
                     t.segment = 0;
                     t.segment_total = 0;
@@ -429,6 +435,22 @@ fn set_task_error(task_id: u64, msg: String) {
     }
 }
 
+/// 记录一次失败：累计该集的重试次数，并把最近错误写到任务和该集上。返回累计次数。
+fn record_failure(task_id: u64, ep: u32, msg: String) -> u32 {
+    let mut m = lock();
+    let mut attempts = 0;
+    if let Some(t) = m.tasks.iter_mut().find(|t| t.id == task_id) {
+        if let Some(e) = t.episodes.iter_mut().find(|e| e.ep == ep) {
+            e.attempts = e.attempts.saturating_add(1);
+            attempts = e.attempts;
+            e.error = msg.clone();
+        }
+        t.error = msg;
+        t.updated_at = now_ts();
+    }
+    attempts
+}
+
 fn mark_episode(task_id: u64, ep: u32, status: &str, error: &str) {
     let mut m = lock();
     if let Some(t) = m.tasks.iter_mut().find(|t| t.id == task_id) {
@@ -637,11 +659,12 @@ async fn download_episode_with_retry(
             Ok(()) => return Ok(()),
             Err(e) if e == CANCELED => return Err(e),
             Err(e) => {
+                let attempts = record_failure(task_id, ep, e.clone());
                 last = e;
                 if attempt < MAX_ATTEMPTS {
                     set_task_error(
                         task_id,
-                        format!("第 {ep} 集下载失败，正在重试（{attempt}/{MAX_ATTEMPTS}）"),
+                        format!("第 {ep} 集下载失败（累计重试 {attempts} 次），正在自动重试（{attempt}/{MAX_ATTEMPTS}）"),
                     );
                     emit_tasks(app);
                     tokio::time::sleep(std::time::Duration::from_millis(700 * attempt as u64)).await;
@@ -861,6 +884,7 @@ pub async fn download_series(
                             status: "pending".into(),
                             segments: 0,
                             segments_total: 0,
+                            attempts: 0,
                             error: String::new(),
                         }),
                     }
@@ -890,6 +914,7 @@ pub async fn download_series(
                             status: "pending".into(),
                             segments: 0,
                             segments_total: 0,
+                            attempts: 0,
                             error: String::new(),
                         })
                         .collect(),
@@ -982,6 +1007,39 @@ pub async fn download_task_remove(app: AppHandle, task_id: u64) -> Result<(), St
             m.cancel = true;
         }
         m.tasks.retain(|t| t.id != task_id);
+    }
+    persist();
+    emit_tasks(&app);
+    ensure_worker(&app);
+    Ok(())
+}
+
+/// 单集重试：把指定集重新放回队列（保留历史重试次数），其余集数状态不变。
+#[tauri::command]
+pub async fn download_episode_retry(app: AppHandle, task_id: u64, ep: u32) -> Result<(), String> {
+    {
+        let mut m = lock();
+        let Some(t) = m.tasks.iter_mut().find(|t| t.id == task_id) else {
+            return Err("任务不存在".into());
+        };
+        let Some(e) = t.episodes.iter_mut().find(|e| e.ep == ep) else {
+            return Err("该集不在任务中".into());
+        };
+        if e.status == "downloading" {
+            return Err("该集正在下载中".into());
+        }
+        if e.status == "done" {
+            return Err("该集已下载完成".into());
+        }
+        e.status = "pending".into();
+        e.error.clear();
+        e.segments = 0;
+        e.segments_total = 0;
+        if t.status != "downloading" {
+            t.status = "queued".into();
+        }
+        t.error.clear();
+        t.updated_at = now_ts();
     }
     persist();
     emit_tasks(&app);

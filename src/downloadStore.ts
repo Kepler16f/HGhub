@@ -13,6 +13,8 @@ export type DownloadEpisode = {
   status: DownloadEpisodeStatus;
   segments: number;
   segments_total: number;
+  /** 累计失败重试次数（自动 + 手动） */
+  attempts: number;
   error: string;
 };
 
@@ -148,6 +150,12 @@ export async function resumeTask(taskId: number): Promise<void> {
 
 export async function removeTask(taskId: number): Promise<void> {
   await api.downloadTaskRemove(taskId);
+  await refresh();
+}
+
+/** 单集重试：只把这一集重新排队，其他集不受影响。 */
+export async function retryEpisode(taskId: number, ep: number): Promise<void> {
+  await api.downloadEpisodeRetry(taskId, ep);
   await refresh();
 }
 
