@@ -30,15 +30,17 @@ export function WaterfallCard({ v, onOpen }: { v: VideoCard; onOpen: () => void 
   );
 }
 
-/* ——— 近无缝瀑布流 ——— */
+/* ——— 稳定瀑布流 ———
+   不能用 CSS 多列（columns + column-fill:balance）：分页追加卡片时浏览器会重新平衡各列，
+   新数据全部挤进其中一列、已有卡片整体换列跳动，表现为「单列刷新 + 位置错乱」。
+   卡片本身是固定宽高比（等比封面），改用 Grid 按行追加，既有卡片位置不会再变化。 */
 export function Masonry({ videos, onOpen, wide = false, gap = "gap-1" }: {
   videos: VideoCard[]; onOpen: (v: VideoCard) => void; wide?: boolean; gap?: string;
 }) {
-  const mb = gap === "gap-1" ? "mb-1" : "mb-1.5";
   return (
-    <div className={`${wide ? "columns-3 xl:columns-4" : "columns-2"} ${gap} [column-fill:balance]`}>
+    <div className={`grid ${wide ? "grid-cols-3 xl:grid-cols-4" : "grid-cols-2"} ${gap}`}>
       {videos.map((v) => (
-        <div key={v.id} className={`break-inside-avoid ${mb}`}>
+        <div key={v.id}>
           <WaterfallCard v={v} onOpen={() => onOpen(v)} />
         </div>
       ))}

@@ -179,13 +179,18 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
   const [err, setErr] = useState<string | null>(null);
   const busy = useRef(false);
   const sentinel = useRef<HTMLDivElement>(null);
+  /* 分页状态放进 ref：供触底观察器回调读取最新值，避免观察器随页码变化反复重建 */
+  const pager = useRef({ page: 0, pages: 1 });
+  pager.current = { page, pages };
 
-  const loadMore = async () => {
-    if (busy.current || page >= pages) return;
+  const loadMore = useCallback(async () => {
+    if (busy.current) return;
+    const { page: cur, pages: total } = pager.current;
+    if (cur >= total) return;
     busy.current = true;
     setLoading(true);
     try {
-      const next = page + 1;
+      const next = cur + 1;
       const res = await api.category(cate, next, 20);
       setItems((prev) => {
         const seen = new Set(prev.map((x) => x.id));
@@ -200,23 +205,30 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
       busy.current = false;
       setLoading(false);
     }
-  };
+  }, [cate]);
 
-  useEffect(() => { loadMore(); /* eslint-disable-next-line */ }, []);
+  const loadMoreRef = useRef(loadMore);
+  loadMoreRef.current = loadMore;
+
+  useEffect(() => { void loadMore(); }, [loadMore]);
+
+  /* 触底加载：观察器只在挂载时创建一次。
+     之前依赖 [page, pages] 反复重建，新观察器会立即回调当前相交状态，
+     触底标记仍在可视区时会连续自动翻页（重复加载、列表反复重排）。 */
   useEffect(() => {
     const el = sentinel.current;
-    if (!el) return;
-    const io = new IntersectionObserver((es) => { if (es[0].isIntersecting) loadMore(); }, { rootMargin: "600px" });
+    if (!el) return undefined;
+    const io = new IntersectionObserver((es) => {
+      if (es.some((e) => e.isIntersecting)) void loadMoreRef.current();
+    }, { rootMargin: "600px" });
     io.observe(el);
     return () => io.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pages]);
+  }, []);
 
-  const sorted = [...items].sort((a, b) => {
-    if (sort === "最热") return (b.hot || 0) - (a.hot || 0);
-    if (sort === "高分") return (b.score || 0) - (a.score || 0);
-    return b.id - a.id;
-  });
+  /* 「最新」沿用接口返回顺序（分页本身就是最新序），保证翻页只追加、不插队；
+     只有用户显式选择「最热 / 高分」时才在本地重排。 */
+  const sorted = sort === "最新" ? items : [...items].sort((a, b) =>
+    sort === "最热" ? (b.hot || 0) - (a.hot || 0) : (b.score || 0) - (a.score || 0));
 
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">
