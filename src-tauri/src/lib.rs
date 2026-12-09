@@ -6,6 +6,7 @@ mod logging;
 #[cfg(target_os = "macos")]
 mod macos_titlebar;
 mod media;
+mod mobile_ui;
 mod net;
 mod network_policy;
 mod playback_log;
@@ -72,6 +73,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_android_storage::init())
+        .plugin(tauri_plugin_android_statusbar::init())
         .manage(Api::new())
         .setup(|app| {
             if let Ok(dir) = app.path().app_data_dir() {
@@ -168,6 +170,7 @@ pub fn run() {
             api::check_update,
             api::open_url,
             api::set_orientation,
+            mobile_ui::android_status_bar_apply,
             api::api_login,
             api::api_register,
             api::api_logout,

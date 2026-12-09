@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { api, platform as envPlatform } from "./api";
+import { api, applyAndroidStatusBar, platform as envPlatform } from "./api";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "./html";
 import type { User } from "./types";
 
@@ -158,6 +158,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     applyTheme(theme);
+    // 安卓状态栏跟随应用主题，同时把真实状态栏高度写入 --sat 的安全区变量
+    void applyAndroidStatusBar(theme === "dark").then((top) => {
+      if (top > 0) document.documentElement.style.setProperty("--android-sat", `${Math.ceil(top)}px`);
+    });
     try { localStorage.setItem("hghub_theme", theme); } catch { /* ignore */ }
   }, [theme]);
 

@@ -1,0 +1,17 @@
+[package]
+name = "tauri-plugin-android-statusbar"
+version = "0.1.0"
+description = "安卓端状态栏适配（透明背景、图标颜色跟随应用主题、上报状态栏高度）"
+edition = "2021"
+links = "tauri-plugin-android-statusbar"
+
+[lib]
+name = "tauri_plugin_android_statusbar"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+tauri = { version = "2", default-features = false }
+serde_json = "1"

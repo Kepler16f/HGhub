@@ -27,6 +27,8 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 # 安卓端存储权限桥接：下载保存到公共目录前检查并申请权限
 tauri-plugin-android-storage = { path = "plugins/android-storage" }
+# 安卓端状态栏桥接：状态栏透明、图标颜色跟随应用主题、上报状态栏高度
+tauri-plugin-android-statusbar = { path = "plugins/android-statusbar" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["formatting"] }

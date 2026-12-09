@@ -1640,6 +1640,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "tauri-plugin-android-statusbar",
  "tauri-plugin-android-storage",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
@@ -4114,6 +4115,15 @@ dependencies = [
  "serde_json",
  "tauri-utils",
  "walkdir",
+]
+
+[[package]]
+name = "tauri-plugin-android-statusbar"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
 ]
 
 [[package]]

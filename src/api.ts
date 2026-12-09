@@ -43,6 +43,18 @@ export const playlist = (url: string) => `${LOCAL}/hls?u=${encodeURIComponent(ur
 /** 写一行到应用数据目录 debug.log（用户反馈「打不开」时要的就是它） */
 export const logLine = (msg: string) => invoke("debug_log", { msg }).catch(() => {});
 
+/** 安卓状态栏：透明背景 + 图标明暗跟随应用主题，返回状态栏高度（CSS px）。非 Android 返回 0。 */
+export async function applyAndroidStatusBar(dark: boolean): Promise<number> {
+  if (!isAndroid) return 0;
+  try {
+    const top = await invoke<number>("android_status_bar_apply", { dark });
+    return typeof top === "number" && Number.isFinite(top) ? top : 0;
+  } catch {
+    // 旧宿主或原生插件缺失时保持现状即可
+    return 0;
+  }
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   try {
     return (await invoke(cmd, args)) as T;
