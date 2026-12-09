@@ -10,7 +10,7 @@ import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
 import { ArticlePanel, CommentsPanel, DownloadPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
-import { loadDownloadInfo, startDownload, pauseCurrentTask, useDownloadTasks, taskDoneCount } from "../downloadStore";
+import { loadDownloadInfo, startDownload, pauseAllTasks, pauseTask, useDownloadTasks, taskDoneCount } from "../downloadStore";
 import {
   IBack, IBoltF, IDownload, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
@@ -112,7 +112,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const [heartBurst, setHeartBurst] = useState(0);
   /* 下载任务：运行中的任务用于进度浮层；当前剧集已在队列中时隐藏下载入口避免重复触发 */
   const dlTasks = useDownloadTasks();
-  const dlRunning = dlTasks.find((t) => t.status === "downloading");
+  /* 多任务并发：浮层展示第一个任务，超过一个时只显示任务数 */
+  const dlRunningList = dlTasks.filter((t) => t.status === "downloading");
+  const dlRunning = dlRunningList[0];
   /* —— 移动端手势 & 竖屏横片缩放 —— */
   const [holdSpeed, setHoldSpeed] = useState(false);
   const [speedLock, setSpeedLock] = useState(false);
@@ -1482,16 +1484,24 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       )}
       {controlsLocked && <PlaybackLock active={active} onUnlock={() => { setControlsLocked(false); wake(); }} />}
 
-      {/* 下载进度浮层：展示队列里正在执行的任务 */}
+      {/* 下载进度浮层：展示队列里正在执行的任务（多任务并发时只报数量） */}
       {dlRunning && (
         <div className="absolute left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 hg-chip-strong elev-2"
           style={{ bottom: "calc(var(--sab, 0px) + 80px)" }}>
           <span className="w-4 h-4 spinner" />
           <span className="text-[11px] font-semibold tabular-nums whitespace-nowrap max-w-[46vw] truncate">
-            下载中「{dlRunning.title}」第{dlRunning.current_ep}集 · {taskDoneCount(dlRunning)}/{dlRunning.episodes.length}集
+            {dlRunningList.length > 1
+              ? `下载中 ${dlRunningList.length} 个任务`
+              : `下载中「${dlRunning.title}」第${dlRunning.current_ep}集 · ${taskDoneCount(dlRunning)}/${dlRunning.episodes.length}集`}
           </span>
-          {dlRunning.segment_total > 0 && <span className="text-[10px] text-mut tabular-nums">分片 {dlRunning.segment}/{dlRunning.segment_total}</span>}
-          <button onClick={() => pauseCurrentTask().catch(() => {})} className="text-[11px] text-danger pressable ml-1">暂停</button>
+          {dlRunningList.length === 1 && dlRunning.segment_total > 0 && (
+            <span className="text-[10px] text-mut tabular-nums">分片 {dlRunning.segment}/{dlRunning.segment_total}</span>
+          )}
+          <button
+            onClick={() => { void (dlRunningList.length > 1 ? pauseAllTasks() : pauseTask(dlRunning.id)); }}
+            className="text-[11px] text-danger pressable ml-1">
+            {dlRunningList.length > 1 ? "全部暂停" : "暂停"}
+          </button>
           <button onClick={() => store.push({ kind: "downloads" })} className="text-[11px] text-primary pressable">管理</button>
         </div>
       )}

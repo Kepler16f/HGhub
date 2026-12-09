@@ -36,13 +36,13 @@ export type DownloadTask = {
   line?: string;
 };
 
-type Snapshot = { tasks: DownloadTask[]; ready: boolean };
+type Snapshot = { tasks: DownloadTask[]; ready: boolean; concurrency: number };
 
-let snapshot: Snapshot = { tasks: [], ready: false };
+let snapshot: Snapshot = { tasks: [], ready: false, concurrency: 3 };
 const listeners = new Set<() => void>();
 
-function setTasks(tasks: DownloadTask[]) {
-  snapshot = { tasks, ready: true };
+function setTasks(tasks: DownloadTask[], concurrency?: number) {
+  snapshot = { tasks, ready: true, concurrency: concurrency ?? snapshot.concurrency };
   listeners.forEach((fn) => fn());
 }
 
@@ -62,6 +62,11 @@ export function useDownloadReady(): boolean {
   return useSyncExternalStore(subscribe, () => snapshot.ready, () => snapshot.ready);
 }
 
+/** 同时下载任务数（1~5，默认 3）。 */
+export function useDownloadConcurrency(): number {
+  return useSyncExternalStore(subscribe, () => snapshot.concurrency, () => snapshot.concurrency);
+}
+
 export function getDownloadTasks(): DownloadTask[] {
   return snapshot.tasks;
 }
@@ -69,7 +74,8 @@ export function getDownloadTasks(): DownloadTask[] {
 async function refresh(): Promise<void> {
   try {
     const r = await api.downloadList();
-    setTasks((r.tasks as DownloadTask[]) || []);
+    const concurrency = typeof r.concurrency === "number" ? r.concurrency : undefined;
+    setTasks((r.tasks as DownloadTask[]) || [], concurrency);
   } catch {
     // 非 Tauri 环境（浏览器预览）或后端异常：保留现有快照
     if (!snapshot.ready) setTasks([]);
@@ -141,8 +147,8 @@ export async function startDownload(
   return !!res?.id;
 }
 
-/** 暂停当前正在下载的任务（播放页浮层用）。 */
-export async function pauseCurrentTask(): Promise<void> {
+/** 暂停所有正在下载的任务（多任务并发时播放页浮层的「暂停」用它）。 */
+export async function pauseAllTasks(): Promise<void> {
   await api.downloadCancel();
   await refresh();
 }
@@ -150,6 +156,13 @@ export async function pauseCurrentTask(): Promise<void> {
 export async function pauseTask(taskId: number): Promise<void> {
   await api.downloadTaskPause(taskId);
   await refresh();
+}
+
+/** 设置同时下载任务数（1~5）。调小不会打断已在进行中的任务，只是不再接新的。 */
+export async function setConcurrency(value: number): Promise<number> {
+  const res = await api.downloadConcurrencySet(value);
+  setTasks(snapshot.tasks, res?.value ?? value);
+  return res?.value ?? value;
 }
 
 export async function resumeTask(taskId: number): Promise<void> {

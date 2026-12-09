@@ -139,7 +139,12 @@ export const api = {
   downloadPermissionCheck: () => call<boolean>("download_permission_check"),
   downloadPermissionRequest: () => call<void>("download_permission_request"),
   /** 下载任务列表（下载管理页 + 全局进度） */
-  downloadList: () => call<{ tasks: unknown[] }>("download_list"),
+  downloadList: () => call<{ tasks: unknown[]; concurrency?: number }>("download_list"),
+  /** 同时下载任务数（默认 3，可调 1~5） */
+  downloadConcurrencyGet: () =>
+    call<{ value: number; min: number; max: number; default: number }>("download_concurrency_get"),
+  downloadConcurrencySet: (concurrency: number) =>
+    call<{ value: number }>("download_concurrency_set", { concurrency }),
   /** 发起下载：入队；同一部剧重复发起会合并集数。
    *  source 传入播放器当前正在使用的地址与集数，下载会优先沿用它（同一条链路），
    *  拿不到或已过期时后端再按当前线路重新解析。 */

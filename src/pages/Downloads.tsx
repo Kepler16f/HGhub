@@ -3,8 +3,9 @@ import { useStore } from "../store";
 import { Empty } from "../components/ui";
 import { hostOf } from "../api";
 import {
-  pauseTask, refreshDownloadTasks, removeTask, resumeTask, retryEpisode, taskDoneCount, taskFailedEpisodes, taskPercent,
-  useDownloadTasks, type DownloadEpisodeStatus, type DownloadTask, type DownloadTaskStatus,
+  pauseTask, refreshDownloadTasks, removeTask, resumeTask, retryEpisode, setConcurrency, taskDoneCount, taskFailedEpisodes,
+  taskPercent, useDownloadConcurrency, useDownloadTasks,
+  type DownloadEpisodeStatus, type DownloadTask, type DownloadTaskStatus,
 } from "../downloadStore";
 import { IBack, ICheck, IChevronDown, IChevronUp, IDownload, IPauseF, IPlayF, IRefresh, ITrash } from "../icons";
 
@@ -36,6 +37,7 @@ const EPISODE_META: Record<DownloadEpisodeStatus, { label: string; cls: string }
 export default function Downloads({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { toast } = useStore();
   const tasks = useDownloadTasks();
+  const concurrency = useDownloadConcurrency();
   const [pending, setPending] = useState<string | null>(null);
   /* 展开的任务 id 集合：首次加载时自动展开下载中 / 有失败的任务 */
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
@@ -44,6 +46,16 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
   useEffect(() => {
     void refreshDownloadTasks();
   }, []);
+
+  /* 同时下载任务数：调大后后端立刻补 worker，调小只是不再接新任务 */
+  const changeConcurrency = (n: number) => {
+    if (n === concurrency || pending) return;
+    setPending("concurrency");
+    setConcurrency(n)
+      .then((value) => toast(`同时下载任务数已设为 ${value}`, "ok"))
+      .catch((e) => toast((e as Error).message || "设置失败", "info"))
+      .finally(() => setPending(null));
+  };
 
   useEffect(() => {
     if (seeded.current || !tasks.length) return;
@@ -56,6 +68,7 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
     [tasks],
   );
   const active = tasks.filter((t) => t.status === "downloading" || t.status === "queued").length;
+  const runningCount = tasks.filter((t) => t.status === "downloading").length;
   const finished = tasks.filter((t) => t.status === "done").length;
 
   const toggleExpanded = (id: number) => setExpanded((prev) => {
@@ -127,6 +140,25 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
 
       <div className="flex-1 scroll-y px-4 pt-3 pb-10">
         <div className={wide ? "max-w-[720px] mx-auto" : ""}>
+          {/* 同时下载任务数：默认 3，最大 5；多任务并行下载不同剧集 */}
+          <div className="rounded-(--r-md) bg-s2 px-3.5 py-2.5 mb-3 flex items-center gap-2">
+            <div className="min-w-0">
+              <div className="text-[12px] text-on">同时下载任务</div>
+              <div className="text-[10px] text-mut mt-0.5">默认 3 · 最大 5{runningCount > 1 ? ` · 当前 ${runningCount} 个并行` : ""}</div>
+            </div>
+            <div className="ml-auto flex items-center gap-1">
+              {[1, 2, 3, 4, 5].map((n) => (
+                <button key={n} onClick={() => changeConcurrency(n)} disabled={pending === "concurrency"}
+                  aria-pressed={n === concurrency} aria-label={`同时下载 ${n} 个任务`}
+                  className={`w-7 h-7 rounded-full text-[11px] font-semibold tabular-nums pressable disabled:opacity-50 ${
+                    n === concurrency ? "bg-primary text-on-primary" : "bg-s3 text-on/70"
+                  }`}>
+                  {n}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {ordered.length ? ordered.map((task) => {
             const done = taskDoneCount(task);
             const total = task.episodes.length;

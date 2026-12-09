@@ -1,7 +1,9 @@
 //! 播放列表下载：把剧集下载到本地，按「剧名」建文件夹保存。
 //!
-//! 下载队列（全局单 worker，串行执行）：
-//! - 多次点击 / 多入口同时发起下载只会入队，不会并发写同一目录（避免漏集、状态互相覆盖）；
+//! 下载队列（worker 池）：
+//! - 同时下载**任务**数可调（1~5，默认 3）：每个 worker 同一时间只处理一个任务，
+//!   任务内的集数按顺序下载；调大立即补 worker，调小不打断已在进行中的任务；
+//! - 同一部剧重复发起只会合并集数，不会产生两个写同一目录的任务（避免漏集、状态互相覆盖）；
 //! - 每集失败自动重试，重试仍失败会记录在对应集上（不再静默跳过），可在「我的 → 下载管理」重试；
 //! - 任务与每集状态落盘（应用数据目录/downloads.json），重启后仍能查看进度与失败信息。
 //!
@@ -122,26 +124,31 @@ pub struct DownloadTask {
 struct DownloadQueue {
     tasks: Vec<DownloadTask>,
     next_id: u64,
-    /// 正在执行的任务 id
-    running: Option<u64>,
-    /// 请求暂停当前任务
-    cancel: bool,
-    /// worker 是否已启动（保证同一时间只有一个队列消费者）
-    worker: bool,
+    /// 正在执行的任务 id（多任务并发，最多 `concurrency` 个）
+    running: Vec<u64>,
+    /// 已请求暂停的任务 id（每个任务独立，暂停一个不影响其它任务）
+    cancel: Vec<u64>,
+    /// 已启动的 worker 数量（每个 worker 同一时间只处理一个任务）
+    workers: usize,
+    /// 同时下载的任务数上限（1~5，默认 3）
+    concurrency: usize,
 }
 
 static MANAGER: Lazy<Mutex<DownloadQueue>> = Lazy::new(|| {
     Mutex::new(DownloadQueue {
         tasks: Vec::new(),
         next_id: 1,
-        running: None,
-        cancel: false,
-        worker: false,
+        running: Vec::new(),
+        cancel: Vec::new(),
+        workers: 0,
+        concurrency: TASK_CONCURRENCY_DEFAULT,
     })
 });
 
 /// 任务状态落盘位置（应用数据目录/downloads.json），由 [`bind`] 在启动时绑定。
 static STATE_FILE: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
+/// 下载偏好（应用数据目录/download_settings.json）：同时下载任务数等。
+static SETTINGS_FILE: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
 
 fn lock() -> std::sync::MutexGuard<'static, DownloadQueue> {
     MANAGER.lock().unwrap_or_else(|e| e.into_inner())
@@ -152,7 +159,11 @@ fn emit_tasks(app: &AppHandle) {
     let _ = app.emit("download://tasks", json!({ "tasks": tasks }));
 }
 
+/// 落盘串行化：多 worker 并发收尾时会同时写 downloads.json，避免交错写入。
+static PERSIST_GUARD: Mutex<()> = Mutex::new(());
+
 fn persist() {
+    let _guard = PERSIST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let path = STATE_FILE.read().ok().and_then(|p| p.clone());
     let Some(path) = path else { return };
     let tasks = lock().tasks.clone();
@@ -162,6 +173,28 @@ fn persist() {
     if let Ok(text) = serde_json::to_string(&json!({ "tasks": tasks })) {
         let _ = std::fs::write(&path, text);
     }
+}
+
+/// 同时下载任务数的合法区间与默认值。
+const TASK_CONCURRENCY_MIN: usize = 1;
+const TASK_CONCURRENCY_MAX: usize = 5;
+const TASK_CONCURRENCY_DEFAULT: usize = 3;
+
+fn clamp_concurrency(value: usize) -> usize {
+    value.clamp(TASK_CONCURRENCY_MIN, TASK_CONCURRENCY_MAX)
+}
+
+fn persist_settings() {
+    let path = SETTINGS_FILE.read().ok().and_then(|p| p.clone());
+    let Some(path) = path else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let concurrency = lock().concurrency;
+    let _ = std::fs::write(
+        &path,
+        json!({ "concurrency": concurrency }).to_string(),
+    );
 }
 
 /// 启动时读回任务列表：上次未跑完的任务统一转为「已暂停」，由用户在下载管理页手动继续。
@@ -203,6 +236,30 @@ pub fn bind(app: &AppHandle) {
     }
     if let Ok(mut cur) = STATE_FILE.write() {
         *cur = path;
+    }
+
+    // 同时下载任务数：读回落盘值并夹到 1~5，配置损坏时用默认 3
+    let settings = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("download_settings.json"));
+    let concurrency = settings
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.get("concurrency").and_then(|c| c.as_u64()))
+        .map(|n| clamp_concurrency(n as usize))
+        .unwrap_or(TASK_CONCURRENCY_DEFAULT);
+    {
+        let mut m = lock();
+        m.concurrency = concurrency;
+        m.running.clear();
+        m.cancel.clear();
+        m.workers = 0;
+    }
+    if let Ok(mut cur) = SETTINGS_FILE.write() {
+        *cur = settings;
     }
     persist();
 }
@@ -585,8 +642,12 @@ enum NextEpisode {
 }
 
 fn cancel_requested(task_id: u64) -> bool {
-    let m = lock();
-    m.running == Some(task_id) && m.cancel
+    lock().cancel.contains(&task_id)
+}
+
+/// 当前正在执行的任务数（用于按并发数调整每个任务的分片窗口）。
+fn active_task_count() -> usize {
+    lock().running.len()
 }
 
 fn set_task_error(task_id: u64, msg: String) {
@@ -689,7 +750,7 @@ fn report_progress(app: &AppHandle, task_id: u64, ep: u32, segment: u32, total: 
 
 fn next_episode(task_id: u64) -> NextEpisode {
     let mut m = lock();
-    let canceled = m.cancel;
+    let canceled = m.cancel.contains(&task_id);
     let Some(t) = m.tasks.iter_mut().find(|t| t.id == task_id) else {
         return NextEpisode::Removed;
     };
@@ -710,32 +771,60 @@ fn next_episode(task_id: u64) -> NextEpisode {
     NextEpisode::Episode(ep.ep)
 }
 
-fn ensure_worker(app: &AppHandle) {
-    let start = {
+/// worker 占位：worker 结束时（含 panic）自动把并发计数还回去，避免「漏名额」导致后续任务没人接。
+struct WorkerSlot;
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        let mut m = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+        m.workers = m.workers.saturating_sub(1);
+    }
+}
+
+/// 按需补齐 worker：每个 worker 同一时间只跑一个任务，最多 `concurrency` 个。
+fn ensure_workers(app: &AppHandle) {
+    let spawn = {
         let mut m = lock();
-        if m.worker {
-            false
-        } else {
-            m.worker = true;
-            true
-        }
+        let limit = m.concurrency.max(TASK_CONCURRENCY_MIN);
+        let queued = m.tasks.iter().filter(|t| t.status == "queued").count();
+        let want = queued.min(limit.saturating_sub(m.workers));
+        m.workers += want;
+        want
     };
-    if start {
+    for _ in 0..spawn {
         let app = app.clone();
         tauri::async_runtime::spawn(async move { run_worker(app).await });
     }
 }
 
-/// 队列消费者：同一时间只处理一个任务；任务内的集数按顺序下载。
+/// 队列消费者：一个 worker 同一时间只处理一个任务，任务内的集数按顺序下载。
+/// 多个 worker 一起工作 ⇒ 多个任务并发；没有排队任务（或并发上限被调低）时自行退出。
 async fn run_worker(app: AppHandle) {
+    // 计数随 worker 生命周期自动增减（见 WorkerSlot 的 Drop）
+    let _slot = WorkerSlot;
     loop {
-        // 取队首任务
+        // 领取一个排队任务（领取动作与 worker 计数在同一把锁内完成，避免漏调度）
         let job = {
             let mut m = lock();
-            let Some(t) = m.tasks.iter_mut().find(|t| t.status == "queued") else {
-                m.worker = false;
-                break;
+            // 并发上限被调低：多余的 worker 在处理下一个任务前退出
+            if m.workers > m.concurrency.max(TASK_CONCURRENCY_MIN) {
+                return;
+            }
+            // 同一目录不允许两个任务同时写（同名剧集可能来自不同 video_id）：
+            // 先算出正在写的目录，再挑一个不冲突的排队任务
+            let busy_folders: Vec<String> = m
+                .running
+                .iter()
+                .filter_map(|id| m.tasks.iter().find(|t| t.id == *id).map(|t| t.folder.clone()))
+                .collect();
+            let Some(index) = m
+                .tasks
+                .iter()
+                .position(|t| t.status == "queued" && !busy_folders.contains(&t.folder))
+            else {
+                return;
             };
+            let t = &mut m.tasks[index];
             t.status = "downloading".into();
             t.error.clear();
             t.current_ep = 0;
@@ -748,8 +837,8 @@ async fn run_worker(app: AppHandle) {
                 title: t.title.clone(),
                 folder: PathBuf::from(&t.folder),
             };
-            m.running = Some(job.id);
-            m.cancel = false;
+            m.running.push(job.id);
+            m.cancel.retain(|id| *id != job.id);
             job
         };
         persist();
@@ -767,8 +856,8 @@ async fn run_worker(app: AppHandle) {
                     t.error = err.clone();
                     t.updated_at = now_ts();
                 }
-                m.running = None;
-                m.cancel = false;
+                m.running.retain(|id| *id != job.id);
+                m.cancel.retain(|id| *id != job.id);
             }
             persist();
             emit_tasks(&app);
@@ -810,8 +899,8 @@ async fn run_worker(app: AppHandle) {
 
         {
             let mut m = lock();
-            m.running = None;
-            m.cancel = false;
+            m.running.retain(|id| *id != job.id);
+            m.cancel.retain(|id| *id != job.id);
             if let Some(t) = m.tasks.iter_mut().find(|t| t.id == job.id) {
                 if canceled {
                     if t.status == "downloading" {
@@ -1021,8 +1110,13 @@ async fn download_episode(
     }
     report_progress(app, task_id, ep, 0, total as u32);
 
-    // 自适应并发：慢线路/代理会限制同时连接数，固定 8 路会把每一路都拖过超时线
-    let mut window = CONCURRENCY_START;
+    // 自适应并发：慢线路/代理会限制同时连接数，固定 8 路会把每一路都拖过超时线。
+    // 多任务并发时每个任务只开 2 路（3 个任务≈6 路），避免任务之间互相抢带宽。
+    let mut window = if active_task_count() > 1 {
+        CONCURRENCY_START.saturating_sub(1).max(1)
+    } else {
+        CONCURRENCY_START
+    };
     let mut ok_streak = 0usize;
     let mut fail_streak = 0usize;
     let mut pending: HashMap<usize, Vec<u8>> = HashMap::new();
@@ -1233,10 +1327,39 @@ pub async fn download_permission_request(app: AppHandle) -> Result<(), String> {
 /// 下载任务列表（下载管理页 / 全局进度都用它）。
 #[tauri::command]
 pub async fn download_list() -> Result<Value, String> {
-    Ok(json!({ "tasks": lock().tasks.clone() }))
+    let concurrency = lock().concurrency;
+    Ok(json!({ "tasks": lock().tasks.clone(), "concurrency": concurrency }))
 }
 
-/// 发起下载：入队而不是直接阻塞执行。同一部剧重复发起会合并集数，不会产生并发任务。
+/// 读取同时下载任务数（默认 3，可调 1~5）。
+#[tauri::command]
+pub async fn download_concurrency_get() -> Result<Value, String> {
+    Ok(json!({
+        "value": lock().concurrency,
+        "min": TASK_CONCURRENCY_MIN,
+        "max": TASK_CONCURRENCY_MAX,
+        "default": TASK_CONCURRENCY_DEFAULT,
+    }))
+}
+
+/// 设置同时下载任务数：夹到 1~5 并落盘。
+///
+/// 调大后立即补 worker 去接排队任务；调小时不打断已在进行中的任务，
+/// 多出来的 worker 会在各自任务结束后退出（不会为了立刻生效而中断下载）。
+#[tauri::command]
+pub async fn download_concurrency_set(app: AppHandle, concurrency: usize) -> Result<Value, String> {
+    let value = clamp_concurrency(concurrency);
+    {
+        let mut m = lock();
+        m.concurrency = value;
+    }
+    persist_settings();
+    ensure_workers(&app);
+    Ok(json!({ "value": value }))
+}
+
+/// 发起下载：入队而不是直接阻塞执行。同一部剧重复发起会合并集数，不会产生两个重复任务
+/// （不同剧集的任务可以并行，数量由「同时下载任务数」控制）。
 ///
 /// `source_url` / `source_ep` 是播放器当前正在使用的地址与集数：下载会优先沿用它，
 /// 保证「能播放的链路」和「下载用的链路」是同一条；拿不到或已过期时再走接口解析。
@@ -1359,18 +1482,20 @@ pub async fn download_series(
 
     persist();
     emit_tasks(&app);
-    ensure_worker(&app);
+    ensure_workers(&app);
     Ok(json!({ "id": id }))
 }
 
-/// 兼容旧调用：暂停当前正在下载的任务。
+/// 兼容旧入口：暂停**所有**正在下载的任务（多任务并发后不再有「当前任务」）。
 #[tauri::command]
 pub async fn download_cancel() -> Result<(), String> {
-    let running = lock().running;
-    if let Some(id) = running {
+    {
         let mut m = lock();
-        if m.running == Some(id) {
-            m.cancel = true;
+        let running = m.running.clone();
+        for id in running {
+            if !m.cancel.contains(&id) {
+                m.cancel.push(id);
+            }
         }
     }
     Ok(())
@@ -1381,8 +1506,10 @@ pub async fn download_cancel() -> Result<(), String> {
 pub async fn download_task_pause(app: AppHandle, task_id: u64) -> Result<(), String> {
     {
         let mut m = lock();
-        if m.running == Some(task_id) {
-            m.cancel = true;
+        if m.running.contains(&task_id) {
+            if !m.cancel.contains(&task_id) {
+                m.cancel.push(task_id);
+            }
         } else if let Some(t) = m.tasks.iter_mut().find(|t| t.id == task_id) {
             if t.status == "queued" {
                 t.status = "paused".into();
@@ -1421,7 +1548,7 @@ pub async fn download_task_resume(app: AppHandle, task_id: u64) -> Result<(), St
     }
     persist();
     emit_tasks(&app);
-    ensure_worker(&app);
+    ensure_workers(&app);
     Ok(())
 }
 
@@ -1430,14 +1557,14 @@ pub async fn download_task_resume(app: AppHandle, task_id: u64) -> Result<(), St
 pub async fn download_task_remove(app: AppHandle, task_id: u64) -> Result<(), String> {
     {
         let mut m = lock();
-        if m.running == Some(task_id) {
-            m.cancel = true;
+        if m.running.contains(&task_id) && !m.cancel.contains(&task_id) {
+            m.cancel.push(task_id);
         }
         m.tasks.retain(|t| t.id != task_id);
     }
     persist();
     emit_tasks(&app);
-    ensure_worker(&app);
+    ensure_workers(&app);
     Ok(())
 }
 
@@ -1470,13 +1597,23 @@ pub async fn download_episode_retry(app: AppHandle, task_id: u64, ep: u32) -> Re
     }
     persist();
     emit_tasks(&app);
-    ensure_worker(&app);
+    ensure_workers(&app);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_concurrency_is_clamped_to_supported_range() {
+        assert_eq!(TASK_CONCURRENCY_DEFAULT, 3);
+        assert_eq!(clamp_concurrency(0), TASK_CONCURRENCY_MIN);
+        assert_eq!(clamp_concurrency(1), 1);
+        assert_eq!(clamp_concurrency(3), 3);
+        assert_eq!(clamp_concurrency(5), TASK_CONCURRENCY_MAX);
+        assert_eq!(clamp_concurrency(99), TASK_CONCURRENCY_MAX);
+    }
 
     #[test]
     fn master_playlist_picks_highest_bandwidth_variant() {

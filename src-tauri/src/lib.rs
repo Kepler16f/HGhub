@@ -198,6 +198,8 @@ pub fn run() {
             download::download_permission_check,
             download::download_permission_request,
             download::download_list,
+            download::download_concurrency_get,
+            download::download_concurrency_set,
             download::download_series,
             download::download_cancel,
             download::download_task_pause,

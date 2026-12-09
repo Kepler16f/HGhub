@@ -184,6 +184,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                   {platform === "android"
                     ? "安卓端保存到外置存储 /storage/emulated/0/HGhub/剧名/，需在系统设置中授予「所有文件访问」权限"
                     : "在播放页点「下载」即可下载整部剧，按剧名建文件夹，每集保存为单个 MP4"}
+                  ；同时下载任务数可在「下载管理」页调整（默认 3，最大 5）
                 </div>
               </div>
             </div>
