@@ -16,6 +16,9 @@ import {
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
 } from "../icons";
 
+/* 移动端倍速可选档位（默认 1 倍） */
+const PLAY_RATES = [1, 1.2, 1.25, 1.3, 1.35, 1.5, 1.75, 2] as const;
+
 type Props = {
   videoIds: number[];
   startIndex?: number;
@@ -118,6 +121,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   /* —— 移动端手势 & 竖屏横片缩放 —— */
   const [holdSpeed, setHoldSpeed] = useState(false);
   const [speedLock, setSpeedLock] = useState(false);
+  /* 移动端倍速选择面板开关 */
+  const [rateMenu, setRateMenu] = useState(false);
   const [lockArmed, setLockArmed] = useState(false);
   const holdRef = useRef(false);
   const lockArmedRef = useRef(false);
@@ -279,6 +284,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
   /* 倍速：长按 / 锁定 → 2.0x，否则用基准倍速 */
   const effRate = holdSpeed || speedLock ? 2 : rate;
+  /* 打开倍速选择面板：若处于 2x 锁定先解除，避免所选倍速被锁定值覆盖 */
+  const openRateMenu = () => { if (speedLock) setSpeedLock(false); setRateMenu(true); };
   /* 进度条显示百分比（拖动时用拖动值） */
   const barProgress = barPct ?? (duration ? time / duration : 0);
   /* 是否为横屏视频（16:9 等宽大于高） */
@@ -1090,9 +1097,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                         <button
                           onClick={() => {
                             if (speedLock) { setSpeedLock(false); return; }
-                            const seq = [1, 1.25, 1.5, 2];
-                            const idx = seq.indexOf(rate);
-                            setRate(seq[(idx + 1) % seq.length]);
+                            openRateMenu();
                           }}
                           className={`ml-auto shrink-0 flex items-center gap-1 px-2.5 h-8 rounded-full text-[12px] font-bold pressable ${effRate !== 1 ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
                           <IBoltF size={12} />{effRate}x
@@ -1100,6 +1105,26 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                         <span className="shrink-0 text-[11.5px] hg-ink-4 tabular-nums">{fmtTime(duration)}</span>
                       </div>
                     </>
+                  )}
+
+                  {/* 移动端：倍速选择浮层（默认 1 倍） */}
+                  {!isDesktop && rateMenu && (
+                    <div className="absolute inset-0 z-50 flex items-center justify-center"
+                      style={{ background: "rgba(0,0,0,.42)" }} onClick={() => setRateMenu(false)}>
+                      <div className="hg-chip-strong backdrop-blur-md rounded-2xl px-3 py-3 elev-2"
+                        onClick={(e) => e.stopPropagation()}>
+                        <p className="text-[12px] font-semibold hg-ink-2 mb-2 text-center">播放速度</p>
+                        <div className="grid grid-cols-4 gap-2">
+                          {PLAY_RATES.map((v) => (
+                            <button key={v}
+                              onClick={() => { setRate(v); setRateMenu(false); }}
+                              className={`h-9 w-[58px] rounded-(--r-ctl) text-[12px] font-semibold pressable ${rate === v ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
+                              {v === 1 ? "1.0x" : `${v}x`}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
                   )}
                 </div>
               ) : (
@@ -1220,6 +1245,11 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">下载</span>
                     </button>
                   )}
+                  {/* 倍速入口：点击弹出倍速选择浮层 */}
+                  <button onClick={openRateMenu} className="flex flex-col items-center gap-1 pressable" aria-label="倍速">
+                    <IBoltF size={25} className={effRate !== 1 ? "hg-gold" : "hg-ink hg-ov-shadow"} />
+                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">{effRate !== 1 ? `${effRate}x` : "倍速"}</span>
+                  </button>
                   <button onClick={enterFs} className="flex flex-col items-center gap-1 pressable" aria-label="全屏">
                     <IExpand size={26} className="hg-ink hg-ov-shadow" />
                     <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">全屏</span>
