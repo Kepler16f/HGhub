@@ -12,7 +12,7 @@
     "test:api-loading": "node scripts/test-api-loading.mjs",
     "tauri": "tauri",
     "app:dev": "tauri dev",
-    "app:build": "tauri build",
+    "app:build": "tauri build --no-sign",
     "macos:dev": "tauri dev --config src-tauri/tauri.macos.conf.json",
     "macos:build": "tauri build --config src-tauri/tauri.macos.conf.json",
     "macos:build:arm64": "tauri build --config src-tauri/tauri.macos.conf.json --target aarch64-apple-darwin",
