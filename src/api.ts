@@ -38,10 +38,28 @@ export const cover = (url?: string, _w = 480) =>
 /** 播放列表：经本地协议改写分片地址，规避 CORS 与防盗链。 */
 export const playlist = (url: string) => `${LOCAL}/hls?u=${encodeURIComponent(url)}`;
 
+/** 本地已下载视频：经本地协议读取文件（支持 Range，可拖动进度），不消耗流量。 */
+export const localFile = (path: string) => `${LOCAL}/file?p=${encodeURIComponent(path)}`;
+
+/** 本地已下载的 TS 视频：包装成单分片 HLS（原生 video 无法解码 TS），交给 hls.js 播放。 */
+export const localHls = (path: string) => `${LOCAL}/localhls?p=${encodeURIComponent(path)}`;
+
 /* ── 调用封装 ───────────────────────────────────────────── */
 
 /** 写一行到应用数据目录 debug.log（用户反馈「打不开」时要的就是它） */
 export const logLine = (msg: string) => invoke("debug_log", { msg }).catch(() => {});
+
+/** 安卓状态栏：透明背景 + 图标明暗跟随应用主题，返回状态栏高度（CSS px）。非 Android 返回 0。 */
+export async function applyAndroidStatusBar(dark: boolean): Promise<number> {
+  if (!isAndroid) return 0;
+  try {
+    const top = await invoke<number>("android_status_bar_apply", { dark });
+    return typeof top === "number" && Number.isFinite(top) ? top : 0;
+  } catch {
+    // 旧宿主或原生插件缺失时保持现状即可
+    return 0;
+  }
+}
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   try {
@@ -110,11 +128,57 @@ export const api = {
   lineState: () => call<LineState>("line_state"),
   lineSet: (url: string) => call<string>("line_set", { url }),
   lineMirrors: () => call<LineMirrors>("line_mirrors"),
+  /** 可达性探测：后端每测完一条会推 `line://probe` 事件（见 lineStore.ts），
+   *  返回值是完整数组，事件不可用时兜底。 */
   lineProbe: (urls: string[]) => call<LineProbe[]>("line_probe", { urls }),
 
   /* 更新检查：对比 GitHub Release 的 tag */
   checkUpdate: () => call<UpdateInfo>("check_update"),
   openUrl: (url: string) => call<void>("open_url", { url }),
+
+  /* 下载：播放列表（单部剧全部集数） */
+  downloadDirGet: () => call<{ dir: string; default: string }>("download_dir_get"),
+  downloadDirSet: (dir: string) => call<string>("download_dir_set", { dir }),
+  /** 已下载完成的集数（用于下载面板置灰，避免重复下载） */
+  downloadDoneEpisodes: (title: string) => call<number[]>("download_done_episodes", { title }),
+  /** 已下载剧集的本地文件（未下载返回 null）：播放时优先用它，命中后不再请求在线地址。
+   *  container 为 ts 时需走 localHls 包装播放，mp4 可直接用 localFile 播放。 */
+  downloadLocalPath: (videoId: number, ep: number, title?: string) =>
+    call<{ path: string; container: "mp4" | "ts" } | null>("download_local_path", { videoId, ep, title: title || null }),
+  /** 安卓端存储权限：首次下载前检查 / 触发申请（桌面端恒为 true） */
+  downloadPermissionCheck: () => call<boolean>("download_permission_check"),
+  downloadPermissionRequest: () => call<void>("download_permission_request"),
+  /** 下载任务列表（下载管理页 + 全局进度） */
+  downloadList: () => call<{ tasks: unknown[]; concurrency?: number }>("download_list"),
+  /** 同时下载任务数（默认 3，可调 1~5） */
+  downloadConcurrencyGet: () =>
+    call<{ value: number; min: number; max: number; default: number }>("download_concurrency_get"),
+  downloadConcurrencySet: (concurrency: number) =>
+    call<{ value: number }>("download_concurrency_set", { concurrency }),
+  /** 发起下载：入队；同一部剧重复发起会合并集数。
+   *  source 传入播放器当前正在使用的地址与集数，下载会优先沿用它（同一条链路），
+   *  拿不到或已过期时后端再按当前线路重新解析。 */
+  downloadSeries: (
+    videoId: number,
+    title: string,
+    episodes: number[],
+    source?: { url?: string; ep?: number },
+  ) =>
+    call<{ id: number | null; already?: boolean }>("download_series", {
+      videoId,
+      title,
+      episodes,
+      sourceUrl: source?.url || null,
+      sourceEp: source?.ep ?? null,
+    }),
+  /** 暂停当前正在下载的任务（兼容旧入口） */
+  downloadCancel: () => call<void>("download_cancel"),
+  downloadTaskPause: (taskId: number) => call<void>("download_task_pause", { taskId }),
+  /** 继续 / 重试任务（失败集数会重新排队） */
+  downloadTaskResume: (taskId: number) => call<void>("download_task_resume", { taskId }),
+  downloadTaskRemove: (taskId: number) => call<void>("download_task_remove", { taskId }),
+  /** 单集重试：把指定集重新放回下载队列 */
+  downloadEpisodeRetry: (taskId: number, ep: number) => call<void>("download_episode_retry", { taskId, ep }),
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */
@@ -135,7 +199,15 @@ export type UpdateInfo = {
 export type LineItem = { name?: string; url: string; host?: string };
 export type LineState = { base: string; default: string; fixed: LineItem[] };
 export type LineMirrors = { source: string; script?: string; items: LineItem[] };
-export type LineProbe = { url: string; ok: boolean; status?: number; ms: number; error?: string };
+/** 单条线路的测速结果。`ms` 是接口握手延迟，`kbps` 是真实拉流吞吐（可能测不出）。 */
+export type LineProbe = {
+  url: string;
+  ok: boolean;
+  status?: number | null;
+  ms: number;
+  kbps?: number | null;
+  error?: string;
+};
 
 /** `https://a.b/c` → `a.b`（线路展示用） */
 export const hostOf = (url: string) => {

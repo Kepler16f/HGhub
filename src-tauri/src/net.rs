@@ -37,12 +37,25 @@ pub const DEFAULT_BASE: &str = "https://huangguoai.com";
 static BASE: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(DEFAULT_BASE.to_string()));
 /// 线路配置落盘位置（应用数据目录/line.json），由 [`bind_base`] 在启动时绑定。
 static BASE_FILE: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
+/// 线路代数：每换一次线路 +1。
+///
+/// 下载这类「一次要跑几十分钟」的任务必须能感知线路变化：切线路后旧线路的
+/// 播放地址、分片签名、CDN 节点都可能失效，继续用旧链接只会一路超时。
+/// 任务开始时记下代数，跑的过程中发现代数变了就立刻放弃当前链路，
+/// 按新线路重新走一遍取地址流程（见 download.rs）。
+static BASE_GEN: Lazy<std::sync::atomic::AtomicU64> =
+    Lazy::new(|| std::sync::atomic::AtomicU64::new(0));
 
 /// 当前上游基址。
 pub fn base() -> String {
     BASE.read()
         .map(|b| b.clone())
         .unwrap_or_else(|_| DEFAULT_BASE.to_string())
+}
+
+/// 线路代数：值变化代表线路已经切换。
+pub fn base_generation() -> u64 {
+    BASE_GEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 线路必须是纯 HTTPS origin，不允许路径、认证、查询串或片段。
@@ -99,6 +112,7 @@ pub fn set_base(url: &str) -> Result<String, String> {
         let _ = std::fs::write(path, json!({ "base": next }).to_string());
     }
     if previous != next {
+        BASE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         refresh_client();
         crate::playback_log::record(
             "line.changed",
@@ -943,6 +957,56 @@ pub async fn fetch_bytes(url: &str) -> Result<(Option<String>, Vec<u8>), String>
         }
     })
     .await
+}
+
+/// 下载分片专用抓取：可自定义超时、**只尝试一次**（重试与并发由下载器控制）。
+///
+/// 为什么不能直接复用 [`fetch_bytes`]：它固定 20 秒超时 + 内部 3 次重试，那是为
+/// 播放器设计的（一次只取 1~2 个分片，20 秒足够）。下载是并发的，8 路同时拉会把
+/// 带宽摊薄，单个分片很容易超过 20 秒 ⇒ 播放正常、下载却「请求超时」。
+/// 这里把超时放宽到调用方指定的值，并且失败立刻返回，让下载器先降低并发再重试，
+/// 而不是继续加压。
+pub async fn fetch_media(url: &str, timeout: Duration) -> Result<(Option<String>, Vec<u8>), String> {
+    static NEXT_MEDIA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let request = NEXT_MEDIA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let resource = crate::playback_log::resource_id(url);
+    let referer = format!("{}/", base());
+    let started = Instant::now();
+    crate::playback_log::record(
+        "download.net.begin",
+        json!({"request": request, "resource": resource}),
+    );
+    let mut status = None;
+    let mut headers_ms = None;
+    let result = async {
+        let resp = get(url, timeout, Some("*/*"), Some(&referer)).await?;
+        status = Some(resp.status().as_u16());
+        headers_ms = Some(started.elapsed().as_millis() as u64);
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let bytes = resp.bytes().await.map_err(|e| err_text(&e))?.to_vec();
+        Ok((ctype, bytes))
+    }
+    .await;
+    crate::playback_log::record(
+        "download.net.end",
+        json!({
+            "request": request,
+            "resource": resource,
+            "status": status,
+            "headers_ms": headers_ms,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "bytes": result.as_ref().ok().map(|(_, bytes)| bytes.len()),
+            "error_kind": result.as_ref().err().map(|e: &String| crate::playback_log::error_kind(e)),
+        }),
+    );
+    result
 }
 
 #[cfg(test)]

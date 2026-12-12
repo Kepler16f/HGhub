@@ -1,18 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { api, cover, fmt, fmtTime, isMobile } from "../api";
+import { listen } from "@tauri-apps/api/event";
+import { api, cover, fmt, fmtTime, isAndroid, isLocalMedia, isMobile, localFile, localHls } from "../api";
 import type { Detail, Episode, Post, VideoCard } from "../types";
 import { useStore } from "../store";
-import { Avatar, Img, Sheet } from "./ui";
+import { Avatar, Img, Modal, Sheet } from "./ui";
 import VideoSurface, { type VideoHandle } from "./VideoSurface";
 import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
-import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
+import { ArticlePanel, CommentsPanel, DownloadPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
+import { loadDownloadInfo, startDownload, pauseAllTasks, pauseTask, useDownloadTasks, taskDoneCount } from "../downloadStore";
 import {
-  IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
+  IBack, IBoltF, IDownload, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
 } from "../icons";
+
+/* 移动端倍速可选档位（默认 1 倍） */
+const PLAY_RATES = [1, 1.2, 1.25, 1.3, 1.35, 1.5, 1.75, 2] as const;
 
 type Props = {
   videoIds: number[];
@@ -27,9 +32,11 @@ type Props = {
   /** 从观看记录续播：起始集数与秒数 */
   startEp?: number;
   startTime?: number;
+  /** 标题兜底：从下载管理进入离线播放时详情接口可能不可用，用任务标题展示 */
+  fallbackTitle?: string;
 };
 
-export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime }: Props) {
+export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime, fallbackTitle }: Props) {
   const store = useStore();
   const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen } = store;
   const isDesktop = !isMobile;
@@ -55,6 +62,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   /* 取播放地址失败后手动重试：递增即重新触发拉取 */
   const [playTry, setPlayTry] = useState(0);
   const [panel, setPanel] = useState<"episodes" | "comments" | "article" | "detail" | null>(null);
+  /* 下载选集面板：全部集数 + 已下载集数（null 表示未打开） */
+  const [dlPicker, setDlPicker] = useState<{ episodes: number[]; done: number[] } | null>(null);
+  /* 打开下载面板时播放器正在用的地址：下载优先沿用同一条链路 */
+  const dlSourceRef = useRef<{ ep: number; url: string }>({ ep: 0, url: "" });
+  /* 权限申请跳转系统设置后，返回应用时自动续接下载 */
+  const pendingDownloadRef = useRef(false);
   const [descOpen, setDescOpen] = useState(false);
   /* 续播：拿到时长后再 seek 一次（只对进入时那一条生效） */
   const resumeRef = useRef<{ key: string; t: number } | null>(
@@ -102,9 +115,16 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   }, [paused]);
   const [fullscreen, setFullscreen] = useState(false);
   const [heartBurst, setHeartBurst] = useState(0);
+  /* 下载任务：运行中的任务用于进度浮层；当前剧集已在队列中时隐藏下载入口避免重复触发 */
+  const dlTasks = useDownloadTasks();
+  /* 多任务并发：浮层展示第一个任务，超过一个时只显示任务数 */
+  const dlRunningList = dlTasks.filter((t) => t.status === "downloading");
+  const dlRunning = dlRunningList[0];
   /* —— 移动端手势 & 竖屏横片缩放 —— */
   const [holdSpeed, setHoldSpeed] = useState(false);
   const [speedLock, setSpeedLock] = useState(false);
+  /* 移动端倍速选择面板开关 */
+  const [rateMenu, setRateMenu] = useState(false);
   const [lockArmed, setLockArmed] = useState(false);
   const holdRef = useRef(false);
   const lockArmedRef = useRef(false);
@@ -122,6 +142,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const gesture = useRef<{
     x: number; y: number; startX: number; startY: number; t: number; timer: number | null;
     mode: "idle" | "hold" | "scrub" | "pan"; base: number; width: number; playing: boolean;
+    /** 本次手势是否已触发过上下滑切集（一次手势只切一次，避免连续误切） */
+    epSwiped?: boolean;
   } | null>(null);
 
   const curId = videoIds[index];
@@ -174,7 +196,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         episodes: [] as Episode[],
       }
     : {
-        title: detail?.title || cards[curId]?.title || "",
+        title: detail?.title || cards[curId]?.title || fallbackTitle || "",
         cover: detail?.cover || cards[curId]?.cover || "",
         desc: detail?.description || "",
         author: detail?.author?.name || "黄果短剧",
@@ -190,6 +212,11 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const posterUrl = cover(meta.cover, 900);
   const hasVideo = kind === "video" || !!post?.video_url;
   const articleHtml = kind === "post" && !hasVideo ? (post?.content || "") : "";
+  /* 当前剧集已在下载队列（下载中/排队中）时隐藏下载入口，避免重复触发 */
+  const dlBusyForTitle = dlTasks.some(
+    (t) => (t.video_id === curId || (!!meta.title && t.title === meta.title))
+      && (t.status === "downloading" || t.status === "queued"),
+  );
 
   /* 分享：复制播放链接 */
   const shareLink = () => {
@@ -197,8 +224,71 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     navigator.clipboard?.writeText(u).then(() => toast("链接已复制", "ok")).catch(() => {});
   };
 
+  /* 点击下载：安卓端先检查/申请存储权限，再拉起下载选集面板（默认全选、已下载置灰） */
+  const openDownloadPicker = async () => {
+    const title = meta.title;
+    if (!title) { toast("标题加载中，请稍后再试", "info"); return; }
+    // 记下播放器当前实际使用的地址：下载会先沿用它，保证和「能播的链路」一致
+    // 本地缓存播放时没有在线链路可复用，交给后端按当前线路重新解析
+    dlSourceRef.current = { ep: curEp, url: isLocalMedia(playUrl) ? "" : playUrl };
+    try {
+      if (isAndroid) {
+        const granted = await api.downloadPermissionCheck();
+        if (!granted) {
+          // Android 11+ 跳系统「所有文件访问」设置页；旧版本弹运行时权限
+          pendingDownloadRef.current = true;
+          await api.downloadPermissionRequest();
+          toast("请在系统设置中开启「所有文件访问」权限，授权返回后会自动继续", "info");
+          return;
+        }
+      }
+      const info = await loadDownloadInfo(curId, title);
+      if (!info.episodes.length) { toast("该剧暂无集数", "info"); return; }
+      setDlPicker(info);
+    } catch (e) {
+      toast((e as Error).message || "获取剧集失败", "info");
+    }
+  };
+
+  /* 从系统设置授权返回应用后，自动续接上次被权限打断的下载操作 */
+  useEffect(() => {
+    if (!isAndroid) return undefined;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible" || !pendingDownloadRef.current) return;
+      pendingDownloadRef.current = false;
+      void (async () => {
+        try {
+          if (!(await api.downloadPermissionCheck())) return;
+          const title = meta.title;
+          if (!title) return;
+          const info = await loadDownloadInfo(curId, title);
+          if (info.episodes.length) setDlPicker(info);
+        } catch {
+          // 静默失败：用户可再次点击下载重试
+        }
+      })();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [curId, meta.title]);
+
+  /* 下载面板确认：只提交选中的集数（已下载/已在队列中的集数不会出现在可选列表） */
+  const confirmDownload = (eps: number[]) => {
+    const title = meta.title;
+    setDlPicker(null);
+    if (!eps.length) return;
+    // 只有当前集被选中时才复用播放地址；其余集由后端按当前线路重新解析
+    const src = dlSourceRef.current;
+    const source = src.url && eps.includes(src.ep) ? { ep: src.ep, url: src.url } : undefined;
+    startDownload(curId, title, eps, source)
+      .then((queued) => toast(queued ? `已加入下载队列「${title}」` : "所选集数均已下载", queued ? "ok" : "info"))
+      .catch((e) => toast((e as Error).message || "下载失败", "info"));
+  };
+
   /* 倍速：长按 / 锁定 → 2.0x，否则用基准倍速 */
   const effRate = holdSpeed || speedLock ? 2 : rate;
+  /* 打开倍速选择面板：若处于 2x 锁定先解除，避免所选倍速被锁定值覆盖 */
+  const openRateMenu = () => { if (speedLock) setSpeedLock(false); setRateMenu(true); };
   /* 进度条显示百分比（拖动时用拖动值） */
   const barProgress = barPct ?? (duration ? time / duration : 0);
   /* 是否为横屏视频（16:9 等宽大于高） */
@@ -325,6 +415,19 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     el.scrollTo({ top: next * el.clientHeight, behavior: "smooth" });
   }, [index, videoIds.length]);
 
+  /** 移动端上下滑：上滑切下一集、下滑切上一集；当前剧没有相邻集数时才切换作品 */
+  const switchEp = useCallback((delta: number) => {
+    const list = detail?.episodes || [];
+    const idx = list.findIndex((e) => e.ep_num === curEp);
+    const target = idx >= 0 ? list[idx + delta] : undefined;
+    if (target) {
+      setEpMap((m) => ({ ...m, [curId]: target.ep_num }));
+      toast(`第 ${target.ep_num} 集`, "info");
+      return;
+    }
+    go(delta);
+  }, [detail, curEp, curId, go, toast]);
+
   /* 初始定位 */
   useEffect(() => {
     const el = boxRef.current;
@@ -360,22 +463,65 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind, index, videoIds]);
 
-  /* 拉播放地址 */
+  /* 拉播放地址：已下载的集数优先播放本地缓存 —— 命中后不再请求在线地址，
+     既节省流量，也让无网络时能继续播放缓存。只有本地没有缓存时才走在线接口。
+     localLookupRef 记住每次查询结果（"" = 确认无缓存，具体地址 = 命中），避免重复查询。 */
+  const localLookupRef = useRef<Record<string, string>>({});
+  /* 本地缓存文件播放失败过的集数：不再反复命中坏文件，回退在线地址 */
+  const localBlockedRef = useRef<Set<string>>(new Set());
+  /* 帖子不参与下载，标题变化也不需要补查缓存 */
+  const titleDep = kind === "video" ? meta.title : "";
   useEffect(() => {
     if (!curId) return;
-    if (playUrls[playKey]) return;
+    const lookupKey = `${curId}:${curEp}:${titleDep}:${playTry}`;
+    const cachedLocal = localLookupRef.current[lookupKey];
+    // 已命中本地缓存：直接播放本地文件（可能覆盖先前的在线地址）
+    if (cachedLocal) {
+      setPlayUrls((m) => (m[playKey] === cachedLocal ? m : { ...m, [playKey]: cachedLocal }));
+      return;
+    }
+    // 已有在线地址，或确认过没有缓存：无需再次解析
+    if (cachedLocal === "" || playUrls[playKey]) return;
     let alive = true;
-    api.play(curId, curEp)
-      .then((info) => {
+    const loadOnline = () =>
+      api.play(curId, curEp)
+        .then((info) => {
+          if (!alive) return;
+          if (!info?.video_url) throw new Error("暂无播放地址");
+          setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
+          addHistory(curId, curEp);
+        })
+        .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
+
+    // 吃瓜帖子不参与下载，维持在线播放
+    if (kind !== "video") {
+      void loadOnline();
+      return () => { alive = false; };
+    }
+
+    // 本地缓存文件不可用（损坏 / 被移动）：直接回退在线，避免卡在坏缓存上
+    if (localBlockedRef.current.has(`${curId}:${curEp}`)) {
+      void loadOnline();
+      return () => { alive = false; };
+    }
+
+    api.downloadLocalPath(curId, curEp, meta.title || "")
+      .catch(() => null)
+      .then((local) => {
         if (!alive) return;
-        if (!info?.video_url) throw new Error("暂无播放地址");
-        setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
-        addHistory(curId, curEp);
-      })
-      .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
+        // mp4（fMP4 合并产物）直接播放文件；ts（分片拼接）需要本地 HLS 包装
+        const url = local ? (local.container === "ts" ? localHls(local.path) : localFile(local.path)) : "";
+        localLookupRef.current[lookupKey] = url;
+        if (url) {
+          setPlayUrls((m) => ({ ...m, [playKey]: url }));
+          addHistory(curId, curEp);
+          return;
+        }
+        void loadOnline();
+      });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [curId, curEp, playTry]);
+  }, [curId, curEp, playTry, titleDep]);
 
   /* 切换条目/集数时重置播放与缩放状态 */
   useEffect(() => {
@@ -384,6 +530,16 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     setPortraitFit("contain");
     setZoom({ scale: 1, x: 0, y: 0, gesturing: false });
   }, [playKey]);
+
+  /* 观看线路变了：旧线路的播放地址/分片签名都失效，丢掉缓存并按新线路重新解析。
+     下载侧同理（Rust 记录线路代数，切换后自动重新取一遍下载元数据）。 */
+  const lineVersionRef = useRef(store.lineVersion);
+  useEffect(() => {
+    if (lineVersionRef.current === store.lineVersion) return;
+    lineVersionRef.current = store.lineVersion;
+    setPlayUrls({});
+    setPlayTry((v) => v + 1);
+  }, [store.lineVersion]);
 
   /* 进出全屏时复位双指缩放并校准滚动条位置 */
   useEffect(() => {
@@ -451,6 +607,39 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     document.addEventListener("fullscreenchange", onFs);
     return () => document.removeEventListener("fullscreenchange", onFs);
   }, []);
+
+  /* 退到后台即暂停音视频：页面隐藏（移动端切后台 / 锁屏）或窗口失焦（桌面最小化）时暂停，
+     回到前台按进入前的播放状态恢复，避免后台继续出声；用户手动暂停过的不恢复 */
+  const wasPlayingBeforeHiddenRef = useRef(false);
+  const pauseWhenHidden = () => {
+    const v = videoRef.current?.el();
+    if (!v || v.paused || v.ended) return;
+    wasPlayingBeforeHiddenRef.current = true;
+    videoRef.current?.pause();
+  };
+  const resumeWhenVisible = () => {
+    if (!wasPlayingBeforeHiddenRef.current) return;
+    wasPlayingBeforeHiddenRef.current = false;
+    videoRef.current?.play();
+  };
+  useEffect(() => {
+    const onVisibility = () => { document.hidden ? pauseWhenHidden() : resumeWhenVisible(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    // 桌面端窗口失焦/最小化时暂停；移动端下拉通知栏也会触发窗口 blur，
+    // 但此时应用仍在前台，不能暂停，移动端只以 visibilitychange 为准。
+    let offBlur: (() => void) | undefined;
+    let offFocus: (() => void) | undefined;
+    if (isDesktop) {
+      listen("tauri://blur", pauseWhenHidden).then((u) => { offBlur = u; }).catch(() => { /* 非 Tauri 宿主忽略 */ });
+      listen("tauri://focused", resumeWhenVisible).then((u) => { offFocus = u; }).catch(() => { /* 非 Tauri 宿主忽略 */ });
+    }
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      offBlur?.();
+      offFocus?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDesktop]);
 
   const toggleFull = () => {
     const el = boxRef.current?.parentElement;
@@ -540,6 +729,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       t: Date.now(), base: time, width: span,
       playing: videoRef.current?.el()?.paused === false,
       mode: "idle" as "idle" | "hold" | "scrub" | "pan",
+      epSwiped: false,
       timer: window.setTimeout(() => {
         const cur = gesture.current;
         if (!cur || cur.mode !== "idle" || pinchRef.current) return;
@@ -597,6 +787,14 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       const target = Math.max(0, Math.min(total - 0.2, g.base + (dx / g.width) * total));
       scrubTarget.current = target;
       setScrub({ pct: (target / total) * 100, target });
+    }
+
+    /* 移动端 context 模式（搜索/榜单/分类点进来的播放页）：上滑切下一集、下滑切上一集
+       （与短视频流一致：内容向上滑出、下一个进入）；当前剧没有相邻集数时才滑到上一部/下一部作品；
+       一次手势只触发一次 */
+    if (g.mode === "pan" && mode === "context" && !isDesktop && !g.epSwiped) {
+      if (dy < -64) { g.epSwiped = true; switchEp(1); }
+      else if (dy > 64) { g.epSwiped = true; switchEp(-1); }
     }
   };
 
@@ -804,7 +1002,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                 <div className={rotated ? "fs-landscape" : (!isDesktop && fs ? "fs-immersive" : "absolute inset-0")}>
                   <div
                     className="absolute inset-0 overflow-hidden"
-                    style={{ touchAction: fs || zoom.scale > 1.05 ? "none" : "pan-y" }}
+                    style={{ touchAction: fs || zoom.scale > 1.05 || (mode === "context" && !isDesktop) ? "none" : "pan-y" }}
                     onTouchStart={onTouchStart}
                     onTouchMove={onTouchMove}
                     onTouchEnd={onTouchEnd}
@@ -837,7 +1035,23 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       onPause={() => setPaused(true)}
                       onWaiting={() => setWaiting(true)}
                       onEnded={() => { const next = episodes.find((e) => e.ep_num === curEp + 1); if (next) pickEp(next.ep_num); }}
-                      onError={(m) => setErr(m)}
+                      onError={(m) => {
+                        // 本地缓存无法播放（文件损坏/格式异常）：标记该集不再命中缓存，
+                        // 清掉本地地址后自动切在线地址，避免用户卡在错误页
+                        if (isLocalMedia(playUrl)) {
+                          localBlockedRef.current.add(`${curId}:${curEp}`);
+                          setPlayUrls((map) => {
+                            if (!(playKey in map)) return map;
+                            const next = { ...map };
+                            delete next[playKey];
+                            return next;
+                          });
+                          setErr("");
+                          setPlayTry((n) => n + 1);
+                          return;
+                        }
+                        setErr(m);
+                      }}
                     />
                   </div>
 
@@ -945,9 +1159,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                         <button
                           onClick={() => {
                             if (speedLock) { setSpeedLock(false); return; }
-                            const seq = [1, 1.25, 1.5, 2];
-                            const idx = seq.indexOf(rate);
-                            setRate(seq[(idx + 1) % seq.length]);
+                            openRateMenu();
                           }}
                           className={`ml-auto shrink-0 flex items-center gap-1 px-2.5 h-8 rounded-full text-[12px] font-bold pressable ${effRate !== 1 ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
                           <IBoltF size={12} />{effRate}x
@@ -955,6 +1167,26 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                         <span className="shrink-0 text-[11.5px] hg-ink-4 tabular-nums">{fmtTime(duration)}</span>
                       </div>
                     </>
+                  )}
+
+                  {/* 移动端：倍速选择浮层（默认 1 倍） */}
+                  {!isDesktop && rateMenu && (
+                    <div className="absolute inset-0 z-50 flex items-center justify-center"
+                      style={{ background: "rgba(0,0,0,.42)" }} onClick={() => setRateMenu(false)}>
+                      <div className="hg-chip-strong backdrop-blur-md rounded-2xl px-3 py-3 elev-2"
+                        onClick={(e) => e.stopPropagation()}>
+                        <p className="text-[12px] font-semibold hg-ink-2 mb-2 text-center">播放速度</p>
+                        <div className="grid grid-cols-4 gap-2">
+                          {PLAY_RATES.map((v) => (
+                            <button key={v}
+                              onClick={() => { setRate(v); setRateMenu(false); }}
+                              className={`h-9 w-[58px] rounded-(--r-ctl) text-[12px] font-semibold pressable ${rate === v ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
+                              {v === 1 ? "1.0x" : `${v}x`}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
                   )}
                 </div>
               ) : (
@@ -1055,7 +1287,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                 )
               ) : null}
 
-              {/* 右侧操作栏（移动端）：收藏 / 评论 / 全屏 / 分享
+              {/* 右侧操作栏（移动端）：收藏 / 评论 / 下载 / 全屏 / 分享
                   颜色写死不跟主题走：浅色主题下这些字必须仍是白色 */}
               {!fs && !clean && !isDesktop && (
                 <div className="absolute right-3 z-20 flex flex-col items-center gap-[16px]"
@@ -1067,6 +1299,18 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                   <button onClick={() => setPanel("comments")} className="flex flex-col items-center gap-1 pressable" aria-label="评论">
                     <ICommentF size={26} className="hg-ink hg-ov-shadow" />
                     <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">评论</span>
+                  </button>
+                  {/* 下载入口：移动端与桌面端保持一致，本剧已在队列中时隐藏避免重复触发 */}
+                  {kind === "video" && !dlBusyForTitle && (
+                    <button onClick={openDownloadPicker} className="flex flex-col items-center gap-1 pressable" aria-label="下载">
+                      <IDownload size={24} className="hg-ink hg-ov-shadow" />
+                      <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">下载</span>
+                    </button>
+                  )}
+                  {/* 倍速入口：点击弹出倍速选择浮层 */}
+                  <button onClick={openRateMenu} className="flex flex-col items-center gap-1 pressable" aria-label="倍速">
+                    <IBoltF size={25} className={effRate !== 1 ? "hg-gold" : "hg-ink hg-ov-shadow"} />
+                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">{effRate !== 1 ? `${effRate}x` : "倍速"}</span>
                   </button>
                   <button onClick={enterFs} className="flex flex-col items-center gap-1 pressable" aria-label="全屏">
                     <IExpand size={26} className="hg-ink hg-ov-shadow" />
@@ -1115,6 +1359,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       <IList size={26} className="text-white tsh" />
                       <span className="text-[10.5px] text-white/90">选集</span>
                     </button>
+
+                    {kind === "video" && !dlBusyForTitle && (
+                      <button onClick={openDownloadPicker} className="flex flex-col items-center gap-1 pressable">
+                        <IDownload size={24} className="text-white tsh" />
+                        <span className="text-[10.5px] text-white/90">下载</span>
+                      </button>
+                    )}
                   </>
                 )}
 
@@ -1162,7 +1413,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                   <div className="relative pt-1.5 pb-2">
                     <button onClick={() => setPanel("detail")}
                       className="px-4 flex items-center gap-0.5 text-[10.5px] font-medium hg-ink hg-ov-shadow pressable">
-                      详情 · 第 {curEp} 集<IChevR size={11} />
+                      详情 · 第 {curEp} 集{episodes.length ? ` · 共 ${episodes.length} 集` : ""}<IChevR size={11} />
                     </button>
                     {isActive && (
                       <div className="mx-4 mt-1.5 relative" style={{ height: 22, touchAction: "none" }}
@@ -1220,7 +1471,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         <div className={`desktop-dock-panel ${panel ? "is-open" : ""}`}>
           <div className="desktop-dock-inner">
             {panel === "episodes" ? (
-              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} />
+              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} title={meta.title} onDownload={openDownloadPicker} />
             ) : panel === "comments" ? (
               <CommentsPanel videoId={curId} ep={curEp} total={meta.comment} kind={kind} onClose={() => setPanel(null)} />
             ) : null}
@@ -1261,7 +1512,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
               <div className="flex-1 min-h-0">
                 {panel === "episodes" ? (
-                  <EpisodesPanel bare videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} />
+                  <EpisodesPanel bare videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} title={meta.title} onDownload={openDownloadPicker} />
                 ) : (
                   <div className="h-full scroll-y px-4 pb-5">
                     {/* 封面 / 标题 / 评分 / 数据 */}
@@ -1324,6 +1575,49 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         </div>
       )}
       {controlsLocked && <PlaybackLock active={active} onUnlock={() => { setControlsLocked(false); wake(); }} />}
+
+      {/* 下载进度浮层：展示队列里正在执行的任务（多任务并发时只报数量） */}
+      {dlRunning && (
+        <div className="absolute left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 hg-chip-strong elev-2"
+          style={{ bottom: "calc(var(--sab, 0px) + 80px)" }}>
+          <span className="w-4 h-4 spinner" />
+          <span className="text-[11px] font-semibold tabular-nums whitespace-nowrap max-w-[46vw] truncate">
+            {dlRunningList.length > 1
+              ? `下载中 ${dlRunningList.length} 个任务`
+              : `下载中「${dlRunning.title}」第${dlRunning.current_ep}集 · ${taskDoneCount(dlRunning)}/${dlRunning.episodes.length}集`}
+          </span>
+          {dlRunningList.length === 1 && dlRunning.segment_total > 0 && (
+            <span className="text-[10px] text-mut tabular-nums">分片 {dlRunning.segment}/{dlRunning.segment_total}</span>
+          )}
+          <button
+            onClick={() => { void (dlRunningList.length > 1 ? pauseAllTasks() : pauseTask(dlRunning.id)); }}
+            className="text-[11px] text-danger pressable ml-1">
+            {dlRunningList.length > 1 ? "全部暂停" : "暂停"}
+          </button>
+          <button onClick={() => store.push({ kind: "downloads" })} className="text-[11px] text-primary pressable">管理</button>
+        </div>
+      )}
+
+      {/* 下载选集：桌面居中弹窗 / 移动端底部弹层；默认全选未下载集数 */}
+      {isDesktop ? (
+        <Modal open={!!dlPicker} onClose={() => setDlPicker(null)} width={400}>
+          {dlPicker && (
+            <div className="flex flex-col" style={{ height: 420 }}>
+              <DownloadPanel title={meta.title} episodes={dlPicker.episodes} done={dlPicker.done}
+                onClose={() => setDlPicker(null)} onConfirm={confirmDownload} />
+            </div>
+          )}
+        </Modal>
+      ) : (
+        <Sheet open={!!dlPicker} onClose={() => setDlPicker(null)}>
+          {dlPicker && (
+            <div className="flex flex-col" style={{ height: "68vh" }}>
+              <DownloadPanel title={meta.title} episodes={dlPicker.episodes} done={dlPicker.done}
+                onClose={() => setDlPicker(null)} onConfirm={confirmDownload} />
+            </div>
+          )}
+        </Sheet>
+      )}
     </div>
   );
 }

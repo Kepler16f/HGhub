@@ -26,6 +26,8 @@ const DEFAULT_SUBDOMAINS: [&str; 19] = [
 const MIRROR_MAX: usize = 60;
 /// 单条线路探测超时
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// 同时探测的线路条数（逐条完成后立即补位，避免慢线路拖住整批）
+const PROBE_CONCURRENCY: usize = 6;
 
 pub fn fixed() -> Value {
     json!(FIXED
@@ -186,33 +188,98 @@ pub async fn probe_api(origin: &str) -> Result<u64, (Option<u16>, String)> {
 }
 
 /// 可达性探测（并发 6 条一组）。只报结果，不做自动切换。
-pub async fn probe(urls: Vec<String>) -> Value {
-    let mut out: Vec<Value> = Vec::new();
-    for chunk in urls.chunks(6) {
-        let mut handles = Vec::new();
-        for u in chunk {
-            let u = u.clone();
-            handles.push(tokio::spawn(async move { probe_one(u).await }));
-        }
-        for h in handles {
-            if let Ok(v) = h.await {
-                out.push(v);
-            }
+///
+/// 结果**逐条回调**：每测完一条就交给调用方（Tauri 命令据此推事件给前端），
+/// 前端可以立刻显示延迟/速度并按结果重排，而不是等整批跑完再一次性刷新。
+/// 返回值仍按**入参顺序**排列（事件是完成顺序），保证旧调用方的下标语义不变。
+pub async fn probe_with<F: Fn(&Value)>(urls: Vec<String>, on_result: F) -> Value {
+    let total = urls.len();
+    let mut slots: Vec<Option<Value>> = vec![None; total];
+    let mut next = 0usize;
+    let mut tasks: tokio::task::JoinSet<(usize, Value)> = tokio::task::JoinSet::new();
+
+    let spawn = |index: usize, tasks: &mut tokio::task::JoinSet<(usize, Value)>| {
+        let url = urls[index].clone();
+        tasks.spawn(async move { (index, probe_one(url).await) });
+    };
+
+    // 先填满并发窗口，之后「完成一条补一条」，保持窗口一直满载
+    while next < total && tasks.len() < PROBE_CONCURRENCY {
+        spawn(next, &mut tasks);
+        next += 1;
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((index, item)) = joined else { continue };
+        on_result(&item);
+        slots[index] = Some(item);
+        if next < total {
+            spawn(next, &mut tasks);
+            next += 1;
         }
     }
-    json!(out)
+
+    json!(slots.into_iter().flatten().collect::<Vec<_>>())
 }
 
 async fn probe_one(url: String) -> Value {
     let base = url.trim_end_matches('/');
     let started = Instant::now();
-    match probe_api(base).await {
-        Ok(ms) => json!({ "url": url, "ok": true, "status": 200, "ms": ms }),
+    // 握手（延迟）与真实接口测速（吞吐）互不依赖，并行执行，缩短整批探测耗时
+    let (latency, kbps) = tokio::join!(probe_api(base), measure_kbps(base));
+    match latency {
+        Ok(ms) => json!({ "url": url, "ok": true, "status": 200, "ms": ms, "kbps": kbps }),
         Err((status, e)) => {
             let ms = started.elapsed().as_millis() as u64;
             json!({ "url": url, "ok": false, "status": status, "ms": ms, "error": e })
         }
     }
+}
+
+/// 真实加载测速：拉一次真实封面图（数百 KB 的媒体载荷），用「字节 / 毫秒」估算吞吐（KB/s）。
+///
+/// 为什么不用小 JSON 接口：接口响应只有几百字节，吞吐被握手/RTT 主导，
+/// 算出来恒为 1KB/s 量级，既反映不了带宽也没有区分度；封面图下载才是真实的拉流能力。
+async fn measure_kbps(base: &str) -> Option<u64> {
+    // 1. 取一条真实视频卡片的封面地址（public 快速 JSON 通道）
+    let packet = json!({
+        "method": "GET",
+        "path": "/api/videos?page=1&size=1",
+        "body": "",
+        "content_type": "",
+    });
+    let url = format!("{base}/api/public/request");
+    let referer = format!("{base}/");
+    let resp = crate::net::post_json_raw(&url, Duration::from_secs(6), &packet, &[("X-HG-Public-JSON", "1")], &referer).await.ok()?;
+    let data: Value = serde_json::from_str(&resp.text).ok()?;
+    let mut cover = data
+        .get("data")?
+        .get("items")?
+        .get(0)?
+        .get("cover")?
+        .as_str()?
+        .to_string();
+    if cover.is_empty() {
+        return None;
+    }
+    // 相对地址补全 origin
+    if !(cover.starts_with("http://") || cover.starts_with("https://")) {
+        cover = format!("{base}{cover}");
+    }
+
+    // 2. 直连拉封面：一次请求计时，吞吐 = 字节数 / 毫秒数（1 B/ms = 1 KB/s）
+    let started = Instant::now();
+    let resp = crate::net::get(&cover, Duration::from_secs(8), None, Some(&referer)).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let elapsed = started.elapsed().as_millis().max(1) as u64;
+    // 载荷太小（<2KB）时吞吐仍被 RTT 主导，测不出有效带宽，直接放弃该指标
+    if bytes.len() < 2048 {
+        return None;
+    }
+    Some(bytes.len() as u64 / elapsed)
 }
 
 async fn get_text(url: &str) -> Result<String, String> {
@@ -397,7 +464,7 @@ var foreverUrls = [
         ];
         println!(
             "{}",
-            serde_json::to_string_pretty(&probe(urls).await).expect("json")
+            serde_json::to_string_pretty(&probe_with(urls, |_| {}).await).expect("json")
         );
     }
 }

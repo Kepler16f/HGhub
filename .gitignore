@@ -8,6 +8,14 @@ dist-ssr/
 test-results/
 src-tauri/target/
 src-tauri/gen/
+# 本地 Tauri 插件构建生成物
+src-tauri/plugins/*/Cargo.lock
+src-tauri/plugins/*/permissions/
+src-tauri/plugins/*/target/
+src-tauri/plugins/*/android/.tauri/
+src-tauri/plugins/*/android/build/
+src-tauri/plugins/*/android/.gradle/
+src-tauri/plugins/*/android/local.properties
 *.local
 
 # 编辑器 / 系统
