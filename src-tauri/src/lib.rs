@@ -100,11 +100,18 @@ pub fn run() {
                 })
                 .build(),
         )
-        .register_asynchronous_uri_scheme_protocol("hg", |_app, request, responder| {
+        .register_asynchronous_uri_scheme_protocol("hg", |app, request, responder| {
             let request_origin = request
                 .headers()
                 .get("Origin")
                 .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            // 本地已下载视频的 Range 请求：播放器拖动进度条依赖 206 分段响应
+            let range_header = request
+                .headers()
+                .get("Range")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| v.len() <= 100 && v.bytes().all(|b| b.is_ascii_digit() || b"bytes=,- ".contains(&b)))
                 .map(str::to_string);
             if playback_log::enabled() {
                 let resource = url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
@@ -136,8 +143,24 @@ pub fn run() {
             // 自定义协议基址随平台不同，统一定义在 media::LOCAL_ORIGIN
             // （Windows/Android 是 http://<scheme>.localhost，macOS/iOS/Linux 是 <scheme>://localhost）。
             // 它同时是 m3u8 分片/key 改写用的前缀，必须与前端 src/api.ts 的 LOCAL 一致。
+            let app_handle = app.app_handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut resp = media::handle(&path, &query, media::LOCAL_ORIGIN).await;
+                let mut resp = if path == "/file" || path == "/localhls" {
+                    // `?p=<绝对路径>`：直接播放本地已下载文件（不消耗流量）；
+                    // 只允许读取下载目录内的文件（见 media::local_file 的校验）。
+                    let file = url::form_urlencoded::parse(query.as_bytes())
+                        .find_map(|(key, value)| (key == "p").then(|| value.into_owned()))
+                        .unwrap_or_default();
+                    let root = download::media_root(&app_handle);
+                    if path == "/localhls" {
+                        // TS 分片拼接产物无法被 <video> 原生解码：包装成单分片 HLS 交给 hls.js
+                        media::local_playlist(&file, &root, media::LOCAL_ORIGIN)
+                    } else {
+                        media::local_file(&file, range_header.as_deref(), &root)
+                    }
+                } else {
+                    media::handle(&path, &query, media::LOCAL_ORIGIN).await
+                };
                 if let Some(origin) =
                     request_origin.and_then(|s| tauri::http::HeaderValue::from_str(&s).ok())
                 {
@@ -195,6 +218,7 @@ pub fn run() {
             download::download_dir_get,
             download::download_dir_set,
             download::download_done_episodes,
+            download::download_local_path,
             download::download_permission_check,
             download::download_permission_request,
             download::download_list,

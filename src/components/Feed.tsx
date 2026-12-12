@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { api, cover, fmt, fmtTime, isAndroid, isMobile } from "../api";
+import { api, cover, fmt, fmtTime, isAndroid, isLocalMedia, isMobile, localFile, localHls } from "../api";
 import type { Detail, Episode, Post, VideoCard } from "../types";
 import { useStore } from "../store";
 import { Avatar, Img, Modal, Sheet } from "./ui";
@@ -32,9 +32,11 @@ type Props = {
   /** 从观看记录续播：起始集数与秒数 */
   startEp?: number;
   startTime?: number;
+  /** 标题兜底：从下载管理进入离线播放时详情接口可能不可用，用任务标题展示 */
+  fallbackTitle?: string;
 };
 
-export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime }: Props) {
+export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime, fallbackTitle }: Props) {
   const store = useStore();
   const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen } = store;
   const isDesktop = !isMobile;
@@ -194,7 +196,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         episodes: [] as Episode[],
       }
     : {
-        title: detail?.title || cards[curId]?.title || "",
+        title: detail?.title || cards[curId]?.title || fallbackTitle || "",
         cover: detail?.cover || cards[curId]?.cover || "",
         desc: detail?.description || "",
         author: detail?.author?.name || "黄果短剧",
@@ -227,7 +229,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const title = meta.title;
     if (!title) { toast("标题加载中，请稍后再试", "info"); return; }
     // 记下播放器当前实际使用的地址：下载会先沿用它，保证和「能播的链路」一致
-    dlSourceRef.current = { ep: curEp, url: playUrl };
+    // 本地缓存播放时没有在线链路可复用，交给后端按当前线路重新解析
+    dlSourceRef.current = { ep: curEp, url: isLocalMedia(playUrl) ? "" : playUrl };
     try {
       if (isAndroid) {
         const granted = await api.downloadPermissionCheck();
@@ -460,22 +463,65 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind, index, videoIds]);
 
-  /* 拉播放地址 */
+  /* 拉播放地址：已下载的集数优先播放本地缓存 —— 命中后不再请求在线地址，
+     既节省流量，也让无网络时能继续播放缓存。只有本地没有缓存时才走在线接口。
+     localLookupRef 记住每次查询结果（"" = 确认无缓存，具体地址 = 命中），避免重复查询。 */
+  const localLookupRef = useRef<Record<string, string>>({});
+  /* 本地缓存文件播放失败过的集数：不再反复命中坏文件，回退在线地址 */
+  const localBlockedRef = useRef<Set<string>>(new Set());
+  /* 帖子不参与下载，标题变化也不需要补查缓存 */
+  const titleDep = kind === "video" ? meta.title : "";
   useEffect(() => {
     if (!curId) return;
-    if (playUrls[playKey]) return;
+    const lookupKey = `${curId}:${curEp}:${titleDep}:${playTry}`;
+    const cachedLocal = localLookupRef.current[lookupKey];
+    // 已命中本地缓存：直接播放本地文件（可能覆盖先前的在线地址）
+    if (cachedLocal) {
+      setPlayUrls((m) => (m[playKey] === cachedLocal ? m : { ...m, [playKey]: cachedLocal }));
+      return;
+    }
+    // 已有在线地址，或确认过没有缓存：无需再次解析
+    if (cachedLocal === "" || playUrls[playKey]) return;
     let alive = true;
-    api.play(curId, curEp)
-      .then((info) => {
+    const loadOnline = () =>
+      api.play(curId, curEp)
+        .then((info) => {
+          if (!alive) return;
+          if (!info?.video_url) throw new Error("暂无播放地址");
+          setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
+          addHistory(curId, curEp);
+        })
+        .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
+
+    // 吃瓜帖子不参与下载，维持在线播放
+    if (kind !== "video") {
+      void loadOnline();
+      return () => { alive = false; };
+    }
+
+    // 本地缓存文件不可用（损坏 / 被移动）：直接回退在线，避免卡在坏缓存上
+    if (localBlockedRef.current.has(`${curId}:${curEp}`)) {
+      void loadOnline();
+      return () => { alive = false; };
+    }
+
+    api.downloadLocalPath(curId, curEp, meta.title || "")
+      .catch(() => null)
+      .then((local) => {
         if (!alive) return;
-        if (!info?.video_url) throw new Error("暂无播放地址");
-        setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
-        addHistory(curId, curEp);
-      })
-      .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
+        // mp4（fMP4 合并产物）直接播放文件；ts（分片拼接）需要本地 HLS 包装
+        const url = local ? (local.container === "ts" ? localHls(local.path) : localFile(local.path)) : "";
+        localLookupRef.current[lookupKey] = url;
+        if (url) {
+          setPlayUrls((m) => ({ ...m, [playKey]: url }));
+          addHistory(curId, curEp);
+          return;
+        }
+        void loadOnline();
+      });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [curId, curEp, playTry]);
+  }, [curId, curEp, playTry, titleDep]);
 
   /* 切换条目/集数时重置播放与缩放状态 */
   useEffect(() => {
@@ -989,7 +1035,23 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       onPause={() => setPaused(true)}
                       onWaiting={() => setWaiting(true)}
                       onEnded={() => { const next = episodes.find((e) => e.ep_num === curEp + 1); if (next) pickEp(next.ep_num); }}
-                      onError={(m) => setErr(m)}
+                      onError={(m) => {
+                        // 本地缓存无法播放（文件损坏/格式异常）：标记该集不再命中缓存，
+                        // 清掉本地地址后自动切在线地址，避免用户卡在错误页
+                        if (isLocalMedia(playUrl)) {
+                          localBlockedRef.current.add(`${curId}:${curEp}`);
+                          setPlayUrls((map) => {
+                            if (!(playKey in map)) return map;
+                            const next = { ...map };
+                            delete next[playKey];
+                            return next;
+                          });
+                          setErr("");
+                          setPlayTry((n) => n + 1);
+                          return;
+                        }
+                        setErr(m);
+                      }}
                     />
                   </div>
 
@@ -1351,7 +1413,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                   <div className="relative pt-1.5 pb-2">
                     <button onClick={() => setPanel("detail")}
                       className="px-4 flex items-center gap-0.5 text-[10.5px] font-medium hg-ink hg-ov-shadow pressable">
-                      详情 · 第 {curEp} 集<IChevR size={11} />
+                      详情 · 第 {curEp} 集{episodes.length ? ` · 共 ${episodes.length} 集` : ""}<IChevR size={11} />
                     </button>
                     {isActive && (
                       <div className="mx-4 mt-1.5 relative" style={{ height: 22, touchAction: "none" }}

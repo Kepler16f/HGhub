@@ -66,7 +66,9 @@ export function RowCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
   );
 }
 
-/* ——— 排行榜条目 ——— */
+/* ——— 排行榜条目 ———
+   注意：这里不加逐行入场动画（a-rise + animationDelay）。
+   榜单是分批追加渲染的，带延迟的位移动画会让新行先下移再归位，滚动加载时表现为「错位/跳动」。 */
 export function RankRow({ item, onOpen, metricMax }: {
   item: { rank: number; video_id: number; title: string; cover: string; tags: string[]; score: number; metric_value: number; metric_label: string };
   onOpen: () => void; metricMax: number;
@@ -74,8 +76,7 @@ export function RankRow({ item, onOpen, metricMax }: {
   const i = item.rank - 1;
   return (
     <button onClick={onOpen}
-      className={`w-full flex items-center gap-3 p-2.5 rounded-(--r-md) text-left mb-2 pressable a-rise ${i < 3 ? "bg-s3" : "bg-s2"}`}
-      style={{ animationDelay: `${Math.min(i * 35, 300)}ms` }}>
+      className={`w-full flex items-center gap-3 p-2.5 rounded-(--r-md) text-left mb-2 pressable ${i < 3 ? "bg-s3" : "bg-s2"}`}>
       <span className={`w-7 h-7 rounded-full flex items-center justify-center text-[13px] font-bold shrink-0 tabular-nums ${i === 0 ? "bg-primary text-on-primary" : i < 3 ? "tonal" : "text-dim"}`}>{item.rank}</span>
       <div className="relative w-[52px] h-[68px] rounded-lg overflow-hidden bg-s3 shrink-0">
         <Img src={item.cover} />

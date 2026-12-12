@@ -70,7 +70,7 @@ function StackPage({ page, onBack, wide, top, bottomInset }: {
   if (page.kind === "feed") {
     return (
       <Feed videoIds={page.videoIds} startIndex={page.index} title={page.title} kind={page.feedKind || "video"}
-        startEp={page.startEp} startTime={page.startTime}
+        startEp={page.startEp} startTime={page.startTime} fallbackTitle={page.fallbackTitle}
         mode="context" active={top} bottomInset={bottomInset} onBack={onBack} />
     );
   }

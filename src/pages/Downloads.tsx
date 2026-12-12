@@ -35,7 +35,7 @@ const EPISODE_META: Record<DownloadEpisodeStatus, { label: string; cls: string }
 /* 下载管理：查看队列进度、逐集展开、暂停/继续、单集重试、移除记录。
    入口：我的 → 下载管理 */
 export default function Downloads({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { toast } = useStore();
+  const { toast, push } = useStore();
   const tasks = useDownloadTasks();
   const concurrency = useDownloadConcurrency();
   const [pending, setPending] = useState<string | null>(null);
@@ -77,6 +77,30 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
     else next.add(id);
     return next;
   });
+
+  /** 该任务已下载完成的集数（升序） */
+  const doneEpisodes = (task: DownloadTask) =>
+    task.episodes.filter((e) => e.status === "done").map((e) => e.ep).sort((a, b) => a - b);
+
+  /** 播放已下载剧集：走播放页的本地缓存播放（不再请求在线地址，不消耗流量）。
+   *  ep 不传时从最早下载完成的一集开始。 */
+  const playTask = (task: DownloadTask, ep?: number) => {
+    const doneEps = doneEpisodes(task);
+    const startEp = ep && doneEps.includes(ep) ? ep : doneEps[0];
+    if (!startEp) {
+      toast("该任务还没有下载完成的集数", "info");
+      return;
+    }
+    push({
+      kind: "feed",
+      videoIds: [task.video_id],
+      index: 0,
+      title: task.title || `视频 ${task.video_id}`,
+      startEp,
+      // 详情接口不可用（离线）时用任务标题兜底展示
+      fallbackTitle: task.title || undefined,
+    });
+  };
 
   const run = async (key: string, action: () => Promise<void>, failMsg: string) => {
     if (pending) return;
@@ -221,6 +245,12 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
                 </div>
 
                 <div className="flex items-center flex-wrap gap-2 mt-3">
+                  {done > 0 && (
+                    <button disabled={!!pending} onClick={() => playTask(task)}
+                      className="inline-flex items-center gap-1 h-8 px-3 rounded-(--r-ctl) bg-primary text-[11.5px] font-semibold text-on-primary pressable disabled:opacity-50">
+                      <IPlayF size={11} />播放缓存
+                    </button>
+                  )}
                   {act(task)}
                   <button disabled={!!pending} onClick={() => toggleExpanded(task.id)}
                     className="inline-flex items-center gap-1 h-8 px-3 rounded-(--r-ctl) bg-s3 text-[11.5px] text-primary pressable disabled:opacity-50">
@@ -269,7 +299,15 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
                                 <IRefresh size={11} />重试
                               </button>
                             )}
-                            {e.status === "done" && <ICheck size={13} className="shrink-0 text-mint/80" />}
+                            {e.status === "done" && (
+                              <div className="shrink-0 flex items-center gap-1.5">
+                                <button onClick={() => playTask(task, e.ep)} aria-label={`播放第${e.ep}集`}
+                                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-(--r-ctl) bg-s3 text-[10.5px] text-primary pressable">
+                                  <IPlayF size={11} />播放
+                                </button>
+                                <ICheck size={13} className="text-mint/80" />
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -284,7 +322,7 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
           )}
           {ordered.length > 0 && (
             <div className="text-center text-[10px] text-dim mt-4">
-              点剧集卡片可展开查看每一集状态；失败的集可单独重试。下载目录可在 设置 → 下载 中修改。
+              点剧集卡片可展开查看每一集状态；已完成的集可直接播放缓存，失败的集可单独重试。下载目录可在 设置 → 下载 中修改。
             </div>
           )}
         </div>

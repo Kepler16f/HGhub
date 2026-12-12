@@ -1310,6 +1310,61 @@ pub async fn download_done_episodes(app: AppHandle, title: String) -> Result<Vec
     Ok(scan_done(&dir, &title))
 }
 
+/// 本地视频协议（`/file`）允许读取的根目录：下载目录。
+/// 协议路由用它做路径校验，防止播放地址参数被诱导读取下载目录以外的文件。
+pub fn media_root(app: &AppHandle) -> PathBuf {
+    get_dir(app)
+}
+
+/// 查询某一集是否已下载完成，返回本地文件信息（未下载返回 None）。
+///
+/// 播放地址解析遵循「有缓存直接用缓存」：命中后播放器不再请求在线地址，
+/// 既节省流量，也让无网络时依旧能播放已下载剧集。匹配顺序：
+/// 1. 任务记录：同一 video_id 且该集状态为 done（播放页拿到详情前也能命中）；
+/// 2. 按剧名扫描磁盘：「移除记录（本地文件保留）」之后仍能继续播放缓存。
+///
+/// 返回 `{ path, container }`：container 为 `mp4`（fMP4 合并产物，原生播放）
+/// 或 `ts`（TS 分片拼接，前端需经本地 HLS 包装播放）。
+#[tauri::command]
+pub async fn download_local_path(
+    app: AppHandle,
+    video_id: i64,
+    ep: u32,
+    title: Option<String>,
+) -> Result<Option<Value>, String> {
+    // 1. 任务记录命中（文件名规则与下载时一致：{剧名}_第{集}集.mp4）
+    let from_task = {
+        let m = lock();
+        m.tasks
+            .iter()
+            .find(|t| t.video_id == video_id && t.episodes.iter().any(|e| e.ep == ep && e.status == "done"))
+            .map(|t| (PathBuf::from(&t.folder), t.title.clone()))
+    };
+    if let Some((folder, task_title)) = from_task {
+        let path = folder.join(format!("{}_第{ep}集.mp4", sanitize(&task_title)));
+        if path.is_file() {
+            return Ok(Some(local_play_entry(&path)));
+        }
+    }
+    // 2. 按标题扫描磁盘（下载记录被移除但文件仍在的情况）
+    if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+        let safe = sanitize(&title);
+        let path = get_dir(&app).join(&safe).join(format!("{safe}_第{ep}集.mp4"));
+        if path.is_file() {
+            return Ok(Some(local_play_entry(&path)));
+        }
+    }
+    Ok(None)
+}
+
+/// 本地播放条目：文件绝对路径 + 容器类型（见 [`download_local_path`]）。
+fn local_play_entry(path: &Path) -> Value {
+    json!({
+        "path": path.to_string_lossy(),
+        "container": crate::media::container_of(path),
+    })
+}
+
 /// 检查安卓端是否有写入下载目录的权限（桌面端恒为 true）。
 #[tauri::command]
 pub async fn download_permission_check(app: AppHandle) -> Result<bool, String> {

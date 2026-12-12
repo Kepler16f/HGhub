@@ -20,6 +20,8 @@ export type FeedContext = {
   /** 从观看记录续播：起始集数与秒数 */
   startEp?: number;
   startTime?: number;
+  /** 标题兜底（下载管理进入的离线播放：详情接口不可用时展示任务标题） */
+  fallbackTitle?: string;
 };
 
 export type Page =
@@ -32,7 +34,7 @@ export type Page =
   | { kind: "post"; key: string; id: number };
 
 export type PageInput =
-  | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
+  | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number; fallbackTitle?: string }
   | { kind: "channel"; cate: string; name: string }
   | { kind: "ranks" }
   | { kind: "settings" }
@@ -45,10 +47,18 @@ export type Toast = { id: number; msg: string; icon?: "ok" | "heart" | "star" | 
 /** 观看记录：看到第几集、第几秒（`dur` 用来判断是否已看完） */
 export type WatchProgress = { id: number; ep: number; t: number; dur: number; at: number };
 
+/** 单集观看进度：选集面板据此展示每一集的真实进度条（t 已看秒数，dur 该集总时长） */
+export type EpisodeProgress = { t: number; dur: number; at: number };
+
+/** 单集进度最多保留条数：超出后按最近观看时间淘汰，避免 localStorage 无限增长 */
+const EP_PROGRESS_MAX = 600;
+
 type Persist = {
   likes: number[];
   favs: number[];
   history: WatchProgress[];
+  /** 单集进度：键为「视频ID:集数」 */
+  epProgress: Record<string, EpisodeProgress>;
   follows: number[];
   muted: boolean;
   muteOnStartup: boolean;
@@ -58,7 +68,7 @@ type Persist = {
 
 const LS = "hghub_app_v1";
 const DEFAULTS: Persist = {
-  likes: [], favs: [], history: [], follows: [],
+  likes: [], favs: [], history: [], epProgress: {}, follows: [],
   muted: true, muteOnStartup: true, volume: 0.7, searchHist: [],
 };
 
@@ -79,6 +89,34 @@ function normalizeHistory(raw: unknown): WatchProgress[] {
   return out;
 }
 
+/** 旧版本没有单集进度字段；读取时校验，损坏/无效记录直接丢弃 */
+function normalizeEpProgress(raw: unknown): Record<string, EpisodeProgress> {
+  const out: Record<string, EpisodeProgress> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const p = value as Partial<EpisodeProgress> | null;
+    const t = Number(p?.t);
+    const dur = Number(p?.dur);
+    // 键格式必须是「视频ID:集数」，秒数必须是有效正数
+    if (!/^\d+:\d+$/.test(key) || !Number.isFinite(t) || t <= 0) continue;
+    out[key] = { t, dur: Number.isFinite(dur) && dur > 0 ? dur : 0, at: Number(p?.at) || 0 };
+  }
+  return out;
+}
+
+/** 写入单集进度并裁剪总量（超出上限时淘汰最久未看的记录） */
+function putEpProgress(map: Record<string, EpisodeProgress>, key: string, entry: EpisodeProgress) {
+  const next = { ...map, [key]: entry };
+  const keys = Object.keys(next);
+  if (keys.length > EP_PROGRESS_MAX) {
+    keys
+      .sort((a, b) => (next[a].at || 0) - (next[b].at || 0))
+      .slice(0, keys.length - EP_PROGRESS_MAX)
+      .forEach((k) => { delete next[k]; });
+  }
+  return next;
+}
+
 function loadPersist(): Persist {
   try {
     const raw = localStorage.getItem(LS);
@@ -86,7 +124,22 @@ function loadPersist(): Persist {
     const p = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Persist>) };
     // 只在启动时应用；本次使用中取消静音不会关闭此偏好。
     const muteOnStartup = p.muteOnStartup !== false;
-    return { ...p, muteOnStartup, muted: muteOnStartup || p.muted === true, history: normalizeHistory(p.history) };
+    const history = normalizeHistory(p.history);
+    const epProgress = normalizeEpProgress(p.epProgress);
+    // 迁移：旧版本只记录每部剧最后观看的一集，把它补进单集进度，升级后选集里立即能看到进度条
+    for (const h of history) {
+      const key = `${h.id}:${h.ep}`;
+      if (h.t > 0 && h.dur > 0 && !epProgress[key]) {
+        epProgress[key] = { t: h.t, dur: h.dur, at: h.at || Date.now() };
+      }
+    }
+    return {
+      ...p,
+      muteOnStartup,
+      muted: muteOnStartup || p.muted === true,
+      history,
+      epProgress,
+    };
   } catch {
     return DEFAULTS;
   }
@@ -114,6 +167,9 @@ type Store = {
   loginOpen: boolean; setLoginOpen: (b: boolean) => void;
   logout: () => Promise<void>;
   likes: number[]; favs: number[]; history: WatchProgress[]; follows: number[];
+  /** 单集真实进度（键为「视频ID:集数」）：选集面板展示每一集的播放进度条 */
+  epProgress: Record<string, EpisodeProgress>;
+  epProgressOf: (id: number, ep: number) => EpisodeProgress | undefined;
   isLiked: (id: number) => boolean; isFav: (id: number) => boolean;
   toggleLikeLocal: (id: number) => boolean;
   toggleFavLocal: (id: number) => boolean;
@@ -249,10 +305,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         dur: dur ?? prev?.dur ?? 0,
         at: Date.now(),
       };
-      return { ...s, history: [entry, ...s.history.filter((x) => x.id !== id)].slice(0, 80) };
+      // 单集真实进度：只有拿到实际播放秒数才写入（切集/取地址时的空调用不记录）
+      let epProgress = s.epProgress;
+      if (ep !== undefined && t !== undefined && t > 0) {
+        const key = `${id}:${ep}`;
+        const old = epProgress[key];
+        epProgress = putEpProgress(epProgress, key, {
+          t,
+          dur: dur !== undefined && dur > 0 ? dur : old?.dur || 0,
+          at: Date.now(),
+        });
+      }
+      return { ...s, history: [entry, ...s.history.filter((x) => x.id !== id)].slice(0, 80), epProgress };
     });
   }, []);
-  const clearHistory = useCallback(() => setP((s) => ({ ...s, history: [] })), []);
+  const clearHistory = useCallback(() => setP((s) => ({ ...s, history: [], epProgress: {} })), []);
   const addSearch = useCallback((q: string) => {
     const t = q.trim();
     if (!t) return;
@@ -302,6 +369,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     tab, setTab, stack, push, pop,
     user, setUser, loginOpen, setLoginOpen, logout,
     likes: p.likes, favs: p.favs, history: p.history, follows: p.follows,
+    epProgress: p.epProgress,
+    epProgressOf: (id: number, ep: number) => p.epProgress[`${id}:${ep}`],
     isLiked: (id) => p.likes.includes(id),
     isFav: (id) => p.favs.includes(id),
     toggleLikeLocal, toggleFavLocal, toggleFollowLocal, addHistory, clearHistory,

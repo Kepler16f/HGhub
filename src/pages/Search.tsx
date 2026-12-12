@@ -148,24 +148,80 @@ const RANK_TABS = [
   { k: "potential", label: "潜力榜", desc: "按潜力值排序" },
 ] as const;
 
+/** 榜单滚动加载：每次追加渲染的条数。接口一次返回完整榜单，前端分批追加，
+ *  避免一次性全量渲染 + 逐行动画造成的滚动错位与卡顿。 */
+const RANK_BATCH = 20;
+
 export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { push, toast } = useStore();
   const [tab, setTab] = useState<"hot" | "recommend" | "potential">("hot");
   const [items, setItems] = useState<RankItem[]>([]);
   const [loading, setLoading] = useState(true);
+  /* 已渲染条数：滚动触底时按批追加，已渲染的行位置保持不变 */
+  const [visible, setVisible] = useState(RANK_BATCH);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  /* 供滚动监听读取最新状态，避免监听器随状态变化反复重建 */
+  const appendRef = useRef({ visible: 0, total: 0, loading: true });
+  appendRef.current = { visible, total: items.length, loading };
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
+    // 切换榜单先清空旧数据并回到顶部：否则旧榜单会短暂残留，滚动位置也会落在新榜单中部
+    setItems([]);
+    setVisible(RANK_BATCH);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
     api.rank(tab)
-      .then((res) => { if (alive) setItems(res?.items || []); })
+      .then((res) => {
+        if (!alive) return;
+        // 规范化：按名次排序、过滤无效条目、按 video_id 去重。
+        // 接口返回重复/乱序/缺名次时也能稳定渲染，避免列表错位以及播放页索引对不上。
+        const raw: RankItem[] = Array.isArray(res?.items) ? res.items : [];
+        const seen = new Set<number>();
+        const list: RankItem[] = [];
+        raw
+          .slice()
+          .sort((a, b) => (Number(a?.rank) || 0) - (Number(b?.rank) || 0))
+          .forEach((it) => {
+            const id = Number(it?.video_id);
+            if (!id || seen.has(id)) return;
+            seen.add(id);
+            list.push({ ...it, video_id: id, rank: Number(it.rank) || list.length + 1 });
+          });
+        setItems(list);
+      })
       .catch((e) => { if (alive) { setItems([]); toast((e as Error).message || "榜单加载失败", "info"); } })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
   }, [tab, toast]);
 
+  /* 触底追加下一批：滚动监听只挂一次，读 ref 取最新进度 */
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return undefined;
+    const onScroll = () => {
+      const s = appendRef.current;
+      if (s.loading || s.visible >= s.total) return;
+      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 320) {
+        setVisible((n) => Math.min(s.total, n + RANK_BATCH));
+      }
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, []);
+
+  /* 首批不足一屏时继续补下一批，避免底部留白 */
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || loading) return;
+    if (visible < items.length && el.scrollHeight <= el.clientHeight + 320) {
+      setVisible((n) => Math.min(items.length, n + RANK_BATCH));
+    }
+  }, [items, visible, loading]);
+
   const max = Math.max(1, ...items.map((x) => x.metric_value || 0));
   const meta = RANK_TABS.find((t) => t.k === tab)!;
+  const shown = items.slice(0, Math.max(RANK_BATCH, visible));
 
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">
@@ -191,14 +247,20 @@ export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }
         </div>
       </div>
 
-      <div className="flex-1 scroll-y px-3.5 pt-3 pb-8">
+      <div ref={scrollRef} className="flex-1 scroll-y px-3.5 pt-3 pb-8">
         {loading ? (
           <div className="flex justify-center py-12"><div className="w-8 h-8 spinner" /></div>
         ) : items.length ? (
-          items.map((it) => (
-            <RankRow key={`${it.video_id}-${it.rank}`} item={it} metricMax={max}
-              onOpen={() => push({ kind: "feed", videoIds: items.map((x) => x.video_id), index: items.findIndex((x) => x.video_id === it.video_id), title: "HG 热榜" })} />
-          ))
+          <>
+            {shown.map((it) => (
+              <RankRow key={`${it.rank}-${it.video_id}`} item={it} metricMax={max}
+                onOpen={() => push({ kind: "feed", videoIds: items.map((x) => x.video_id), index: items.findIndex((x) => x.video_id === it.video_id), title: "HG 热榜" })} />
+            ))}
+            <div className="flex justify-center py-3">
+              {shown.length < items.length ? <div className="w-5 h-5 spinner" />
+                : <span className="text-[10.5px] text-dim">— 已经到底啦 —</span>}
+            </div>
+          </>
         ) : (
           <Empty icon={<ITrophy size={26} />} title="榜单暂时为空" sub="稍后再来看看，或者去首页刷刷推荐" />
         )}

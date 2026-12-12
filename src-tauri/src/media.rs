@@ -10,6 +10,7 @@ use aes::Aes128;
 use once_cell::sync::Lazy;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::http::{Response, StatusCode};
 
@@ -296,6 +297,190 @@ pub fn clear_caches() {
     if let Ok(mut g) = SEG_CACHE.lock() { g.clear(); }
 }
 
+/* ───────────────────────── 本地已下载视频 ───────────────────────── */
+
+/// 校验并规范化本地文件路径：必须位于下载目录内且是普通文件。
+/// 返回（规范路径，文件大小）；错误码用于直接回应协议请求（404 不存在 / 403 越权）。
+fn checked_local_file(path: &str, root: &Path) -> Result<(std::path::PathBuf, u64), u16> {
+    let Ok(target) = std::fs::canonicalize(path) else {
+        return Err(404);
+    };
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if !target.starts_with(&root) || !target.is_file() {
+        return Err(403);
+    }
+    let total = std::fs::metadata(&target).map(|m| m.len()).map_err(|_| 404u16)?;
+    Ok((target, total))
+}
+
+/// 判断本地下载文件的容器：TS（HLS TS 分片拼接）无法被 <video> 原生解码，需要经本地 HLS 播放；
+/// 其余（fMP4 合并产物）可以直接交给 <video>。
+pub fn container_of(path: &Path) -> &'static str {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return "mp4";
+    };
+    let mut head = [0u8; 376];
+    let Ok(n) = file.read(&mut head) else {
+        return "mp4";
+    };
+    // TS 是 188 字节定长包，包首同步字节 0x47：连续校验前两个包
+    if n >= 376 && head[0] == 0x47 && head[188] == 0x47 {
+        return "ts";
+    }
+    "mp4"
+}
+
+/// 从单个 TS 包解析 PES 头里的 PTS（90kHz）。只处理带 PES 起始标志的包。
+fn ts_packet_pts(packet: &[u8]) -> Option<u64> {
+    if packet.len() < 188 || packet[0] != 0x47 || packet[1] & 0x40 == 0 {
+        return None;
+    }
+    let mut offset = 4;
+    // 有自适应字段时，负载从自适应字段之后开始
+    let adaptation = (packet[3] >> 4) & 0x03;
+    if adaptation & 0x02 != 0 {
+        offset += 1 + packet[4] as usize;
+    }
+    let payload = packet.get(offset..)?;
+    if payload.len() < 14 || payload[0] != 0 || payload[1] != 0 || payload[2] != 1 {
+        return None;
+    }
+    if payload[7] & 0x80 == 0 {
+        return None; // 该 PES 没有 PTS
+    }
+    // PTS 为 33 位，按 90kHz 计数
+    let pts = ((payload[9] as u64 & 0x0E) << 29)
+        | (payload[10] as u64) << 22
+        | ((payload[11] as u64 & 0xFE) << 14)
+        | (payload[12] as u64) << 7
+        | (payload[13] as u64 >> 1);
+    Some(pts)
+}
+
+/// 扫描 TS 文件首尾 PES 的 PTS，得到时长（秒），用于生成本地 HLS 包装播放列表。
+fn ts_duration(path: &Path) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let total = file.metadata().ok()?.len();
+    if total < 188 {
+        return None;
+    }
+    // 首尾各读 1MB：足够覆盖多个 188 字节包，又不会把整集读进内存
+    let window = 1024 * 1024u64;
+    let mut head = vec![0u8; window.min(total) as usize];
+    file.read_exact(&mut head).ok()?;
+    let first = head.chunks_exact(188).find_map(ts_packet_pts)?;
+
+    let tail_len = window.min(total) as usize;
+    let mut tail = vec![0u8; tail_len];
+    file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    // 尾部窗口可能不是从包边界开始，先对齐到 188 字节
+    let last = tail[tail.len() % 188..]
+        .chunks_exact(188)
+        .filter_map(ts_packet_pts)
+        .last()?;
+    if last <= first {
+        return None;
+    }
+    Some((last - first) as f64 / 90_000.0)
+}
+
+/// 本地已下载 TS 视频的 HLS 包装：把整集文件声明为单个分片，交给 hls.js 播放。
+/// 原生 `<video>` 无法解码 TS，这条路径与在线播放共用同一套播放器能力（含拖动定位）。
+pub fn local_playlist(path: &str, root: &Path, origin: &str) -> Response<Vec<u8>> {
+    let target = match checked_local_file(path, root) {
+        Ok((target, _)) => target,
+        Err(status) => {
+            return respond(status, "text/plain", b"local file unavailable".to_vec(), "no-store")
+        }
+    };
+    let Some(duration) = ts_duration(&target) else {
+        return respond(500, "text/plain", b"local file duration unavailable".to_vec(), "no-store");
+    };
+    let segment = format!("{origin}/file?p={}", enc(&target.to_string_lossy()));
+    let body = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:{:.3},\n{}\n#EXT-X-ENDLIST\n",
+        duration.ceil().max(1.0) as u64,
+        duration,
+        segment
+    );
+    respond(200, "application/vnd.apple.mpegurl", body.into_bytes(), "no-store")
+}
+
+/// 解析单区间 `Range: bytes=start-end`（`bytes=-N` 表示最后 N 字节）。
+/// 多区间/非法范围返回 None，调用方按整文件响应。
+fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_raw, end_raw) = spec.split_once('-')?;
+    let (start, end) = if start_raw.trim().is_empty() {
+        // bytes=-N：最后 N 字节
+        let n: u64 = end_raw.trim().parse().ok()?;
+        (total.saturating_sub(n), total.saturating_sub(1))
+    } else {
+        let start: u64 = start_raw.trim().parse().ok()?;
+        let end = match end_raw.trim() {
+            "" => total.saturating_sub(1),
+            v => v.parse::<u64>().ok()?.min(total.saturating_sub(1)),
+        };
+        (start, end)
+    };
+    if total == 0 || start > end || start >= total {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// 播放本地已下载视频（`/file?p=<绝对路径>`）。
+///
+/// 播放器拖动进度条依赖 `Range` 请求，所以命中区间时返回 206 + Content-Range，
+/// 并且只读取请求的那一段，避免整集文件一次性读进内存。
+/// `root` 是下载目录：只允许读取它内部的文件，防止协议参数诱导读取任意路径。
+pub fn local_file(path: &str, range: Option<&str>, root: &Path) -> Response<Vec<u8>> {
+    let (target, total) = match checked_local_file(path, root) {
+        Ok(entry) => entry,
+        Err(status) => {
+            return respond(status, "text/plain", b"local file unavailable".to_vec(), "no-store")
+        }
+    };
+    let (status, start, end) = match range.and_then(|r| parse_range(r, total)) {
+        Some((start, end)) => (206, start, end),
+        None => (200, 0, total.saturating_sub(1)),
+    };
+    let len = if total == 0 { 0 } else { end - start + 1 };
+    let mut body = Vec::with_capacity(len as usize);
+    if len > 0 {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(&target) else {
+            return respond(404, "text/plain", b"local file not found".to_vec(), "no-store");
+        };
+        if file.seek(SeekFrom::Start(start)).is_err() || file.take(len).read_to_end(&mut body).is_err() {
+            return respond(500, "text/plain", b"local file read failed".to_vec(), "no-store");
+        }
+    }
+    // TS 交给 hls.js 作为分片读取；其余（fMP4）按 mp4 播放
+    let ctype = if container_of(&target) == "ts" { "video/mp2t" } else { "video/mp4" };
+    let mut resp = Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+        .header("Content-Type", ctype)
+        .header("Content-Length", len.to_string())
+        .header("Accept-Ranges", "bytes")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", "no-store")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Vec::new()));
+    if status == 206 {
+        if let Ok(value) = format!("bytes {start}-{end}/{total}").parse() {
+            resp.headers_mut().insert("Content-Range", value);
+        }
+    }
+    resp
+}
+
 /* ───────────────────────── 协议响应 ───────────────────────── */
 
 fn respond(status: u16, ctype: &str, body: Vec<u8>, cache: &str) -> Response<Vec<u8>> {
@@ -462,6 +647,102 @@ mod tests {
             LOCAL_ORIGIN,
         );
         assert!(bom.body().starts_with(b"#EXTM3U\n"));
+    }
+
+    #[test]
+    fn range_header_parsing_covers_common_forms() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=100-", 1000), Some((100, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        // 结束位置超出文件长度时按文件末尾截断
+        assert_eq!(parse_range("bytes=0-9999", 1000), Some((0, 999)));
+        // 起点越界 / 倒序 / 多区间 / 非 bytes 单位：按整文件响应
+        assert_eq!(parse_range("bytes=1000-", 1000), None);
+        assert_eq!(parse_range("bytes=5-2", 1000), None);
+        assert_eq!(parse_range("bytes=0-10,20-30", 1000), None);
+        assert_eq!(parse_range("items=0-10", 1000), None);
+        assert_eq!(parse_range("bytes=0-10", 0), None);
+    }
+
+    #[test]
+    fn local_file_serves_ranges_and_rejects_outside_paths() {
+        let root = std::env::temp_dir().join(format!("hghub-media-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("demo_第1集.mp4");
+        std::fs::write(&file, b"0123456789").unwrap();
+        let path = file.to_string_lossy().to_string();
+
+        // 整文件
+        let full = local_file(&path, None, &root);
+        assert_eq!(full.status(), 200);
+        assert_eq!(full.body().as_slice(), b"0123456789");
+        // 区间：206 + Content-Range，只返回请求的那一段
+        let part = local_file(&path, Some("bytes=2-4"), &root);
+        assert_eq!(part.status(), 206);
+        assert_eq!(part.body().as_slice(), b"234");
+        assert_eq!(part.headers()["Content-Range"], "bytes 2-4/10");
+        // 文件不存在
+        let missing = local_file(&root.join("missing.mp4").to_string_lossy(), None, &root);
+        assert_eq!(missing.status(), 404);
+        // 下载目录之外的文件不允许通过协议读取
+        let outside = std::env::temp_dir().join(format!("hghub-media-outside-{}.mp4", std::process::id()));
+        std::fs::write(&outside, b"secret").unwrap();
+        let denied = local_file(&outside.to_string_lossy(), None, &root);
+        assert_eq!(denied.status(), 403);
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 构造一个只含 PES 头与 PTS 的最小 TS 包（188 字节），用于验证容器识别与时长扫描。
+    fn make_ts_packet(pts: u64) -> Vec<u8> {
+        let mut pkt = vec![0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = 0x41; // PUSI=1，PID=0x100
+        pkt[2] = 0x00;
+        pkt[3] = 0x10; // 仅负载，无自适应字段
+        pkt[4..7].copy_from_slice(&[0, 0, 1]); // PES 起始码
+        pkt[7] = 0xE0; // 视频流
+        pkt[10] = 0x80;
+        pkt[11] = 0x80; // 带 PTS
+        pkt[12] = 5; // PES 头数据长度
+        pkt[13] = 0x21 | (((pts >> 30) as u8 & 0x07) << 1);
+        pkt[14] = ((pts >> 22) & 0xFF) as u8;
+        pkt[15] = (((pts >> 15) & 0x7F) as u8) << 1 | 1;
+        pkt[16] = ((pts >> 7) & 0xFF) as u8;
+        pkt[17] = ((pts & 0x7F) as u8) << 1 | 1;
+        pkt
+    }
+
+    #[test]
+    fn ts_container_is_detected_and_wrapped_into_local_playlist() {
+        let root = std::env::temp_dir().join(format!("hghub-ts-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("demo_第1集.mp4");
+        let mut bytes = make_ts_packet(90_000);
+        bytes.extend(make_ts_packet(900_000)); // 首尾 PTS 相差 9 秒
+        std::fs::write(&file, &bytes).unwrap();
+
+        assert_eq!(container_of(&file), "ts");
+        assert!((ts_duration(&file).unwrap() - 9.0).abs() < 0.001);
+
+        // TS 会被包装成单分片 VOD 播放列表，分片地址指向本地 /file
+        let playlist = local_playlist(&file.to_string_lossy(), &root, LOCAL_ORIGIN);
+        assert_eq!(playlist.status(), 200);
+        let body = std::str::from_utf8(playlist.body()).unwrap();
+        assert!(body.starts_with("#EXTM3U"));
+        assert!(body.contains("#EXTINF:9.000,"));
+        assert!(body.contains("#EXT-X-ENDLIST"));
+        assert!(body.contains(&format!("{LOCAL_ORIGIN}/file?p=")));
+
+        // fMP4（ftyp）识别为 mp4：直接原生播放，不需要 HLS 包装
+        let mp4 = root.join("demo_第2集.mp4");
+        std::fs::write(&mp4, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2avc1mp41").unwrap();
+        assert_eq!(container_of(&mp4), "mp4");
+        assert_eq!(local_playlist(&mp4.to_string_lossy(), &root, LOCAL_ORIGIN).status(), 500);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 联网测试：默认跳过，手动跑 `cargo test --lib -- --ignored`。

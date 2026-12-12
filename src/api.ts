@@ -38,6 +38,12 @@ export const cover = (url?: string, _w = 480) =>
 /** 播放列表：经本地协议改写分片地址，规避 CORS 与防盗链。 */
 export const playlist = (url: string) => `${LOCAL}/hls?u=${encodeURIComponent(url)}`;
 
+/** 本地已下载视频：经本地协议读取文件（支持 Range，可拖动进度），不消耗流量。 */
+export const localFile = (path: string) => `${LOCAL}/file?p=${encodeURIComponent(path)}`;
+
+/** 本地已下载的 TS 视频：包装成单分片 HLS（原生 video 无法解码 TS），交给 hls.js 播放。 */
+export const localHls = (path: string) => `${LOCAL}/localhls?p=${encodeURIComponent(path)}`;
+
 /* ── 调用封装 ───────────────────────────────────────────── */
 
 /** 写一行到应用数据目录 debug.log（用户反馈「打不开」时要的就是它） */
@@ -135,6 +141,10 @@ export const api = {
   downloadDirSet: (dir: string) => call<string>("download_dir_set", { dir }),
   /** 已下载完成的集数（用于下载面板置灰，避免重复下载） */
   downloadDoneEpisodes: (title: string) => call<number[]>("download_done_episodes", { title }),
+  /** 已下载剧集的本地文件（未下载返回 null）：播放时优先用它，命中后不再请求在线地址。
+   *  container 为 ts 时需走 localHls 包装播放，mp4 可直接用 localFile 播放。 */
+  downloadLocalPath: (videoId: number, ep: number, title?: string) =>
+    call<{ path: string; container: "mp4" | "ts" } | null>("download_local_path", { videoId, ep, title: title || null }),
   /** 安卓端存储权限：首次下载前检查 / 触发申请（桌面端恒为 true） */
   downloadPermissionCheck: () => call<boolean>("download_permission_check"),
   downloadPermissionRequest: () => call<void>("download_permission_request"),

@@ -21,8 +21,15 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
   /* 本剧已在下载队列（下载中/排队中）时隐藏入口，避免重复触发 */
   const busy = tasks.some((t) => (t.video_id === videoId || (!!title && t.title === title))
     && (t.status === "downloading" || t.status === "queued"));
-  const { toast } = useStore();
+  const { toast, epProgressOf } = useStore();
   const list = asc ? episodes : [...episodes].reverse();
+  /** 该集已观看百分比（0~100）：按真实播放秒数 / 该集总时长计算；
+   *  没有时长记录（没播过或从未拿到时长）时返回 0，不显示进度条 */
+  const watchedPct = (ep: number) => {
+    const p = epProgressOf(videoId, ep);
+    if (!p || p.t <= 0 || p.dur <= 0) return 0;
+    return Math.min(100, Math.max(0, (p.t / p.dur) * 100));
+  };
   /* 下载入口：优先交给父组件（可选择集数），否则保持旧行为整部下载 */
   const download = () => {
     if (onDownload) { onDownload(); return; }
@@ -59,12 +66,24 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
       )}
       <div className="flex-1 scroll-y px-4 pb-4">
         <div className="grid grid-cols-4 gap-2">
-          {list.map((e) => (
-            <button key={e.ep_num} onClick={() => onPick(e.ep_num)}
-              className={`h-10 rounded-(--r-sm) text-[12px] font-semibold pressable ${e.ep_num === current ? "bg-primary text-on-primary" : "bg-s3 text-on/80"}`}>
-              {e.ep_num}
-            </button>
-          ))}
+          {list.map((e) => {
+            const pct = watchedPct(e.ep_num);
+            const on = e.ep_num === current;
+            return (
+              <button key={e.ep_num} onClick={() => onPick(e.ep_num)}
+                aria-label={pct > 1 ? `第${e.ep_num}集，已看${Math.round(pct)}%` : `第${e.ep_num}集`}
+                title={pct > 1 ? `已看 ${Math.round(pct)}%` : undefined}
+                className={`relative overflow-hidden h-10 rounded-(--r-sm) text-[12px] font-semibold pressable ${on ? "bg-primary text-on-primary" : "bg-s3 text-on/80"}`}>
+                <span className="relative z-10">{e.ep_num}</span>
+                {/* 单集真实播放进度：底部细进度条，颜色跟随按钮文字色，深浅色主题都清晰 */}
+                {pct > 1 && (
+                  <span className="absolute inset-x-1 bottom-[3px] h-[2.5px] rounded-full overflow-hidden" style={{ background: "rgba(0,0,0,.22)" }}>
+                    <span className="block h-full rounded-full bg-current" style={{ width: `${pct}%` }} />
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
         {!episodes.length && <div className="text-center text-[11.5px] text-dim py-8">暂无剧集</div>}
       </div>

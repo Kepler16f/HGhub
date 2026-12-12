@@ -166,7 +166,9 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
 
     const proxied = isLocalMedia(src);
     const url = proxied ? src : playlist(src);
-    const useHls = !url.includes("/seg?u=");
+    /* 本地已下载文件（/file?p=）是完整 mp4，只能交给 <video> 原生播放，不能走 HLS */
+    const isLocalFile = proxied && url.includes("/file?p=");
+    const useHls = !isLocalFile && !url.includes("/seg?u=");
     const isIos = platform === "ios";
     trace("source.load", { engine: useHls && Hls.isSupported() ? "hls.js" : "native", auto_play: autoPlay, resource: mediaResource(src) });
 
@@ -397,6 +399,11 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
             nearEndFiredRef.current = true;
             onEnded?.();
           }
+        }}
+        onError={() => {
+          // 原生播放（本地已下载 mp4 / 直连媒体）的解码或读取失败：HLS 错误由 hls.js 上报
+          if (hlsRef.current) return;
+          onError?.(`native/${videoRef.current?.error?.code ?? "unknown"}`);
         }}
       />
     </div>
