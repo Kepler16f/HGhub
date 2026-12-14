@@ -535,22 +535,29 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          name: "HGhub ${{ github.ref_name }}（跨平台统一版 · 修复接口协议与免代理直连）"
+          name: "HGhub ${{ github.ref_name }}（新增剧集下载与离线缓存播放 · 全平台体验优化）"
           body: |
             ## HGhub ${{ github.ref_name }}（跨平台统一版）
 
-            覆盖 macOS / Windows (x64 & ARM64) / Linux (x64 & ARM64) / Android / iOS 的全平台统一版本。
+            覆盖 macOS / Windows (x64 & ARM64) / Linux (x64 & ARM64) / Android / iOS 的全平台统一版本。感谢 @LittleOrange-i 在 [#6](https://github.com/Kepler16f/HGhub/pull/6) 中的重要贡献！
 
             ### ✨ 本次更新
 
-            - **适配源站 `dx150-edge-v1` 分域加密网关（彻底修复 Issue #3：能 ping 通但全线 503/404 无法加载）**
-              - 全量替换已下线的 `/api/edge/request` 接口，基于 `ECDH P-256 + HKDF-SHA256 + AES-256-GCM` 对接 `/api/public/request`、`/api/dynamic/request`、`/api/playback/request` 与 `/api/user/request`（公开列表支持 `X-HG-Public-JSON` 快速通道）。
-            - **修复「不翻墙获取镜像失败 / 假绿灯 / 切线后首页不刷新」**
-              - Windows 下严格对齐注册表系统代理开关，屏蔽残留环境变量代理导致的 `tunnel error`；当代理连接失败或访问直连友好站点异常时自动降级 `.no_proxy()` 直连重试；
-              - 镜像获取与线路探测重构：移除已转为静态导航页的 `huangguoai.ai`（旧配置自动回退主站），探测改为实测 `/api/public/request` 握手可用性，避免假绿灯；增加 `huang-guo.pages.dev` → 种子站点接口 → 导航页多级直连兜底；
-              - 切换线路后自动清空旧报错并重新拉取首页与分类视频流；源站已下线栏目返回 `HTTP 410` 时直接提示原因。
+            - **新增剧集下载与离线缓存播放**
+              - 新增下载管理页，支持选集下载、任务暂停 / 恢复 / 取消、单集失败自动重试（最多 5 次）及多任务并发数可调（1~5）；
+              - 分片并发下载支持根据网络状态自适应调节并发，并在分片失效时跟随当前线路重新解析取址；
+              - 已下载剧集在搜索、推荐、分类、榜单与下载页中优先播放本地缓存文件（支持 `/file` 与 `/localhls` 范围拖动、失败自动回退在线播放）；
+              - 修复安卓端离线播放 500MB+ 大文件 OOM 闪退（统一 4MB 分块响应并对 TS 分段边界寻址），新增安卓公共目录存储权限插件（支持系统目录选择）。
+            - **线路流式测速与冷启动稳定性**
+              - 启动后后台自动刷新镜像并流式推送测速结果（按封面真实下载带宽 `KB/s` 与延迟实时重排，省流量模式跳过自动测速）；
+              - 修复 `reqwest 0.13` 以 `rustls-no-provider` 构建导致部分环境冷启动闪退的问题。
+            - **桌面端与移动端体验优化**
+              - 桌面端侧边栏新增「下载管理」直达入口（带进行中任务计数），调整桌面播放器下载进度浮层位置避免遮挡影片信息，并完善「关于」页平台说明；
+              - 新增安卓状态栏沉浸适配（透明状态栏、图标明暗跟随主题、上报状态栏高度）；
+              - 新增移动端倍速选择面板、应用切后台/锁屏自动暂停（回到前台恢复）及滑动切集手感优化；
+              - 瀑布流改用 Grid 布局并重构排行榜分页渲染，消除卡片跳动与滚动错位。
 
-            ### 📦 下载
+            ### 📦 下载说明
 
             | 平台 | 架构 | 文件 |
             | --- | --- | --- |
@@ -561,20 +568,19 @@ jobs:
             | Windows | x86_64 | `HGhub_${{ steps.ver.outputs.version }}_x64_setup.exe` / `HGhub_${{ steps.ver.outputs.version }}_x64_portable.zip` |
             | Linux | x86_64 | `HGhub_${{ steps.ver.outputs.version }}_amd64.deb` / `HGhub_${{ steps.ver.outputs.version }}_amd64.AppImage` |
             | Linux | ARM64 | `HGhub_${{ steps.ver.outputs.version }}_arm64.deb` / `HGhub_${{ steps.ver.outputs.version }}_aarch64.AppImage` |
-            | Android | armv7 / arm64 / x86_64 | `HGhub_${{ steps.ver.outputs.version }}_arm.apk` / `HGhub_${{ steps.ver.outputs.version }}_arm64.apk` / `HGhub_${{ steps.ver.outputs.version }}_x86_64.apk` |
+            | Android | arm64 / armv7 / x86_64 | `HGhub_${{ steps.ver.outputs.version }}_arm64.apk` / `HGhub_${{ steps.ver.outputs.version }}_arm.apk` / `HGhub_${{ steps.ver.outputs.version }}_x86_64.apk` |
             | iOS | 16+ | `HGhub_${{ steps.ver.outputs.version }}_ios.ipa` |
 
-            > 桌面端自动更新清单（`latest.json`）已包含 macOS (arm64/x64) 与 Windows (x64/arm64) 签名包；Linux 用户请手动下载更新。
+            > 💡 桌面端自动更新清单（`latest.json`）已包含 macOS (arm64/x64) 与 Windows (x64/arm64) 签名包，`v1.2.2` / `v1.2.3` 桌面端用户可在「设置 → 其他 → 检查更新」应用内直接升级；Linux 用户请手动下载更新。
 
-            ### 🍎 macOS 首次打开
+            ### 🔧 安装与使用提示
 
-            ```bash
-            sudo xattr -rd com.apple.quarantine /Applications/HGhub.app
-            ```
+            - **macOS 首次打开**：若提示「已损坏」或「无法验证开发者」，请在终端执行：`sudo xattr -rd com.apple.quarantine /Applications/HGhub.app`
+            - **iOS 侧载安装**：支持 TrollStore 巨魔商店永久免签安装，或 AltStore / SideStore / Sideloadly / 轻松签等工具签名安装。
 
             ### ⚖️ 声明
 
-            本项目采用 PolyForm Noncommercial 1.0.0 许可证，**禁止任何商业用途**。
+            本项目采用 PolyForm Noncommercial 1.0.0 许可证，**禁止任何商业用途**。客户端不运营内容托管服务，不存储、不分发任何视频内容；请在 24 小时内删除相关资源并支持正版。
           files: artifacts/*
           generate_release_notes: false
           fail_on_unmatched_files: true

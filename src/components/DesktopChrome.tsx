@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useStore, type Tab } from "../store";
 import { APP_VERSION } from "../api";
+import { useDownloadTasks } from "../downloadStore";
 import { Avatar } from "./ui";
 import {
-  IClose, IGrid, IGridF, IHome, IHomeF, IMinus, IMoon, IRestore, ISearch, ISettings, ISidebar,
+  IClose, IDownload, IGrid, IGridF, IHome, IHomeF, IMinus, IMoon, IRestore, ISearch, ISettings, ISidebar,
   ISquare, ISun, ITrophy, IUser, IUserF, Logo,
 } from "../icons";
 
@@ -61,10 +62,15 @@ export function DesktopTitleBar({ collapsed, onToggle }: { collapsed: boolean; o
 
 export function DesktopRail({ collapsed }: { collapsed: boolean }) {
   const { tab, setTab, user, setLoginOpen, push, platform, stack } = useStore();
-  /* 从侧栏进入的栈页（排行榜 / 设置）接管高亮，否则「我的」会一直亮着，看起来不像独立页面 */
+  const dlTasks = useDownloadTasks();
+  const activeDl = dlTasks.filter((t) => t.status === "downloading" || t.status === "queued").length;
+  /* 从侧栏进入的栈页（下载管理 / 排行榜 / 设置）接管高亮，否则「我的」会一直亮着，看起来不像独立页面 */
   const top = stack[stack.length - 1];
-  const railPage: "ranks" | "settings" | null =
-    top?.kind === "settings" ? "settings" : top?.kind === "ranks" ? "ranks" : null;
+  const railPage: "downloads" | "ranks" | "settings" | null =
+    top?.kind === "settings" ? "settings"
+    : top?.kind === "ranks" ? "ranks"
+    : top?.kind === "downloads" ? "downloads"
+    : null;
   const onTab = (key: Tab | "search") => !railPage && tab === key;
   const items: { key: Tab; label: string; Icon: typeof IHome; Filled: typeof IHomeF }[] = [
     { key: "home", label: "首页", Icon: IHome, Filled: IHomeF },
@@ -89,6 +95,13 @@ export function DesktopRail({ collapsed }: { collapsed: boolean }) {
               <span className="win-nav-copy">{label}</span>
             </button>
           ))}
+          <button className={`win-nav-item ${railPage === "downloads" ? "is-selected" : ""}`}
+            aria-current={railPage === "downloads" ? "page" : undefined}
+            onClick={() => { if (railPage !== "downloads") push({ kind: "downloads" }); }}>
+            <span className="win-nav-symbol"><IDownload size={21} strokeWidth={1.7} /></span>
+            <span className="win-nav-copy">下载管理</span>
+            {activeDl > 0 && <span className="win-nav-key tabular-nums text-primary">{activeDl}</span>}
+          </button>
           <button className={`win-nav-item ${railPage === "ranks" ? "is-selected" : ""}`}
             aria-current={railPage === "ranks" ? "page" : undefined}
             onClick={() => { if (railPage !== "ranks") push({ kind: "ranks" }); }}>

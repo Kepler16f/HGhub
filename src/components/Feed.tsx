@@ -1576,10 +1576,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       )}
       {controlsLocked && <PlaybackLock active={active} onUnlock={() => { setControlsLocked(false); wake(); }} />}
 
-      {/* 下载进度浮层：展示队列里正在执行的任务（多任务并发时只报数量） */}
+      {/* 下载进度浮层：桌面端置于顶部居中以免遮挡左下视频信息，移动端置于底部安全区上方 */}
       {dlRunning && (
-        <div className="absolute left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 hg-chip-strong elev-2"
-          style={{ bottom: "calc(var(--sab, 0px) + 80px)" }}>
+        <div className="absolute left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-3.5 py-1.5 rounded-full backdrop-blur-md hg-chip-strong elev-2"
+          style={isDesktop ? { top: mode === "context" ? 56 : 16 } : { bottom: "calc(var(--sab, 0px) + 80px)" }}>
           <span className="w-4 h-4 spinner" />
           <span className="text-[11px] font-semibold tabular-nums whitespace-nowrap max-w-[46vw] truncate">
             {dlRunningList.length > 1
