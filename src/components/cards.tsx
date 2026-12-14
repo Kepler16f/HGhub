@@ -30,15 +30,17 @@ export function WaterfallCard({ v, onOpen }: { v: VideoCard; onOpen: () => void 
   );
 }
 
-/* ——— 近无缝瀑布流 ——— */
+/* ——— 稳定瀑布流 ———
+   不能用 CSS 多列（columns + column-fill:balance）：分页追加卡片时浏览器会重新平衡各列，
+   新数据全部挤进其中一列、已有卡片整体换列跳动，表现为「单列刷新 + 位置错乱」。
+   卡片本身是固定宽高比（等比封面），改用 Grid 按行追加，既有卡片位置不会再变化。 */
 export function Masonry({ videos, onOpen, wide = false, gap = "gap-1" }: {
   videos: VideoCard[]; onOpen: (v: VideoCard) => void; wide?: boolean; gap?: string;
 }) {
-  const mb = gap === "gap-1" ? "mb-1" : "mb-1.5";
   return (
-    <div className={`${wide ? "columns-3 xl:columns-4" : "columns-2"} ${gap} [column-fill:balance]`}>
+    <div className={`grid ${wide ? "grid-cols-3 xl:grid-cols-4" : "grid-cols-2"} ${gap}`}>
       {videos.map((v) => (
-        <div key={v.id} className={`break-inside-avoid ${mb}`}>
+        <div key={v.id}>
           <WaterfallCard v={v} onOpen={() => onOpen(v)} />
         </div>
       ))}
@@ -64,7 +66,9 @@ export function RowCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
   );
 }
 
-/* ——— 排行榜条目 ——— */
+/* ——— 排行榜条目 ———
+   注意：这里不加逐行入场动画（a-rise + animationDelay）。
+   榜单是分批追加渲染的，带延迟的位移动画会让新行先下移再归位，滚动加载时表现为「错位/跳动」。 */
 export function RankRow({ item, onOpen, metricMax }: {
   item: { rank: number; video_id: number; title: string; cover: string; tags: string[]; score: number; metric_value: number; metric_label: string };
   onOpen: () => void; metricMax: number;
@@ -72,8 +76,7 @@ export function RankRow({ item, onOpen, metricMax }: {
   const i = item.rank - 1;
   return (
     <button onClick={onOpen}
-      className={`w-full flex items-center gap-3 p-2.5 rounded-(--r-md) text-left mb-2 pressable a-rise ${i < 3 ? "bg-s3" : "bg-s2"}`}
-      style={{ animationDelay: `${Math.min(i * 35, 300)}ms` }}>
+      className={`w-full flex items-center gap-3 p-2.5 rounded-(--r-md) text-left mb-2 pressable ${i < 3 ? "bg-s3" : "bg-s2"}`}>
       <span className={`w-7 h-7 rounded-full flex items-center justify-center text-[13px] font-bold shrink-0 tabular-nums ${i === 0 ? "bg-primary text-on-primary" : i < 3 ? "tonal" : "text-dim"}`}>{item.rank}</span>
       <div className="relative w-[52px] h-[68px] rounded-lg overflow-hidden bg-s3 shrink-0">
         <Img src={item.cover} />

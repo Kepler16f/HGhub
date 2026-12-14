@@ -810,11 +810,14 @@ mod tests {
             .to_string();
 
         // 验证线路探测（主站 ok=true，静态导航页 huangguoai.ai 必须 ok=false）
-        let probed = crate::lines::probe(vec![
-            crate::net::DEFAULT_BASE.to_string(),
-            "https://huangguoai.ai".to_string(),
-            mirror_url.clone(),
-        ])
+        let probed = crate::lines::probe_with(
+            vec![
+                crate::net::DEFAULT_BASE.to_string(),
+                "https://huangguoai.ai".to_string(),
+                mirror_url.clone(),
+            ],
+            |_| {},
+        )
         .await;
         println!("probe={probed}");
         assert_eq!(probed[0]["ok"], true);

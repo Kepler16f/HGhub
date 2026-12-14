@@ -15,6 +15,7 @@
     "core:window:allow-is-fullscreen",
     "core:window:allow-set-fullscreen",
     "updater:default",
-    "process:default"
+    "process:default",
+    "dialog:default"
   ]
 }
