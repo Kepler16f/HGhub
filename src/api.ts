@@ -163,6 +163,7 @@ export const api = {
     title: string,
     episodes: number[],
     source?: { url?: string; ep?: number },
+    cover?: string,
   ) =>
     call<{ id: number | null; already?: boolean }>("download_series", {
       videoId,
@@ -170,6 +171,7 @@ export const api = {
       episodes,
       sourceUrl: source?.url || null,
       sourceEp: source?.ep ?? null,
+      cover: cover || null,
     }),
   /** 暂停当前正在下载的任务（兼容旧入口） */
   downloadCancel: () => call<void>("download_cancel"),
@@ -179,6 +181,24 @@ export const api = {
   downloadTaskRemove: (taskId: number) => call<void>("download_task_remove", { taskId }),
   /** 单集重试：把指定集重新放回下载队列 */
   downloadEpisodeRetry: (taskId: number, ep: number) => call<void>("download_episode_retry", { taskId, ep }),
+  /** 暂停全部任务 */
+  downloadPauseAll: () => call<{ paused: number }>("download_pause_all"),
+  /** 继续全部已暂停 / 有失败的任务 */
+  downloadResumeAll: () => call<{ resumed: number }>("download_resume_all"),
+  /** 清理任务记录（不删除磁盘文件）；不传 ids 时清理所有已结束记录 */
+  downloadClearRecords: (ids?: number[]) =>
+    call<{ removed: number }>("download_clear_records", { ids: ids ?? null }),
+  /** 扫描下载目录：已下载剧集、单集大小与是否仍有任务记录 */
+  downloadDiskScan: () => call<DiskScan>("download_disk_scan"),
+  /** 删除已下载的单集文件或整部剧文件夹 */
+  downloadDeleteFiles: (paths: string[]) =>
+    call<{ removed: number; failed: string[] }>("download_delete_files", { paths }),
+  /** 用系统文件管理器打开下载目录（或其中的子目录） */
+  downloadOpenDir: (path?: string) =>
+    call<void>("download_open_dir", { path: path || null }),
+  /** 保存 / 更新已下载目录的播放元数据（无任务记录的残留目录补全信息用） */
+  downloadLibraryUpsert: (videoId: number, title: string, cover: string, folder: string) =>
+    call<void>("download_library_upsert", { videoId, title, cover: cover || null, folder }),
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */
@@ -212,6 +232,41 @@ export type LineProbe = {
 /** `https://a.b/c` → `a.b`（线路展示用） */
 export const hostOf = (url: string) => {
   try { return new URL(url).host; } catch { return url.replace(/^https?:\/\//, "").replace(/\/.*$/, ""); }
+};
+
+/* ── 下载目录扫描（本地文件管理） ─────────────────────────── */
+
+/** 下载目录里的单个视频文件（一集） */
+export type DiskEpisode = {
+  ep: number;
+  file: string;
+  path: string;
+  size: number;
+  modified: number;
+};
+
+/** 下载目录里的一个剧集文件夹 */
+export type DiskSeries = {
+  title: string;
+  folder: string;
+  path: string;
+  episodes: DiskEpisode[];
+  size: number;
+  modified: number;
+  /** 是否仍有对应的下载任务记录；false 表示记录已移除但文件仍在的残留目录 */
+  tracked: boolean;
+  video_id: number;
+  /** 封面地址（来自任务记录或下载库，无记录时为空） */
+  cover: string;
+  active: boolean;
+  task_id: number;
+};
+
+export type DiskScan = {
+  root: string;
+  total_size: number;
+  total_episodes: number;
+  series: DiskSeries[];
 };
 
 /* ── 自检：验证 webview → 本地协议 → 上游 的取流链路 ───────── */

@@ -34,9 +34,13 @@ type Props = {
   startTime?: number;
   /** 标题兜底：从下载管理进入离线播放时详情接口可能不可用，用任务标题展示 */
   fallbackTitle?: string;
+  /** 封面兜底：详情接口不可用时用本地记录的封面 */
+  fallbackCover?: string;
+  /** 已下载集数兜底：详情接口不可用时选集列表仍可切换已下载的剧集 */
+  fallbackEpisodes?: number[];
 };
 
-export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime, fallbackTitle }: Props) {
+export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime, fallbackTitle, fallbackCover, fallbackEpisodes }: Props) {
   const store = useStore();
   const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen } = store;
   const isDesktop = !isMobile;
@@ -152,7 +156,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const playKey = `${curId}:${curEp}`;
   const playUrl = playUrls[playKey] || "";
   useEffect(() => { videoRef.current?.trace("page.active", { active, view: mode, video_id: curId, episode: curEp }); }, [active, mode, curId, curEp]);
-  const episodes = detail?.episodes || [];
+  /* 剧集列表：在线详情优先；离线 / 无任务记录的本地播放用已下载集数兜底 */
+  const episodes = useMemo(() => {
+    const fromDetail = detail?.episodes || [];
+    if (fromDetail.length) return fromDetail;
+    return (fallbackEpisodes || []).map((n) => ({ ep_num: n, title: "", duration: 0, status: 0 }));
+  }, [detail, fallbackEpisodes]);
   const post = posts[curId];
 
   /* 观看进度：onTime 里每 5 秒落一次；拖动进度条期间忽略底层 timeupdate 防止进度条回跳 */
@@ -197,7 +206,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       }
     : {
         title: detail?.title || cards[curId]?.title || fallbackTitle || "",
-        cover: detail?.cover || cards[curId]?.cover || "",
+        cover: detail?.cover || cards[curId]?.cover || fallbackCover || "",
         desc: detail?.description || "",
         author: detail?.author?.name || "黄果短剧",
         authorId: detail?.author?.id || -1,
@@ -206,7 +215,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         like: detail?.counts?.like ?? cards[curId]?.like_count ?? 0,
         comment: detail?.counts?.comment ?? cards[curId]?.comment_count ?? 0,
         collect: detail?.counts?.collect ?? cards[curId]?.collect_count ?? 0,
-        episodes: detail?.episodes || [],
+        episodes: detail?.episodes?.length ? detail.episodes : episodes,
       };
 
   const posterUrl = cover(meta.cover, 900);
@@ -280,7 +289,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // 只有当前集被选中时才复用播放地址；其余集由后端按当前线路重新解析
     const src = dlSourceRef.current;
     const source = src.url && eps.includes(src.ep) ? { ep: src.ep, url: src.url } : undefined;
-    startDownload(curId, title, eps, source)
+    startDownload(curId, title, eps, source, meta.cover)
       .then((queued) => toast(queued ? `已加入下载队列「${title}」` : "所选集数均已下载", queued ? "ok" : "info"))
       .catch((e) => toast((e as Error).message || "下载失败", "info"));
   };
@@ -417,16 +426,15 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
   /** 移动端上下滑：上滑切下一集、下滑切上一集；当前剧没有相邻集数时才切换作品 */
   const switchEp = useCallback((delta: number) => {
-    const list = detail?.episodes || [];
-    const idx = list.findIndex((e) => e.ep_num === curEp);
-    const target = idx >= 0 ? list[idx + delta] : undefined;
+    const idx = episodes.findIndex((e) => e.ep_num === curEp);
+    const target = idx >= 0 ? episodes[idx + delta] : undefined;
     if (target) {
       setEpMap((m) => ({ ...m, [curId]: target.ep_num }));
       toast(`第 ${target.ep_num} 集`, "info");
       return;
     }
     go(delta);
-  }, [detail, curEp, curId, go, toast]);
+  }, [episodes, curEp, curId, go, toast]);
 
   /* 初始定位 */
   useEffect(() => {
@@ -439,10 +447,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* 拉详情（当前 + 邻接预取） */
+  /* 拉详情（当前 + 邻接预取）；本地纯离线播放没有在线 ID 时跳过 */
   useEffect(() => {
     let alive = true;
-    const need = [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean);
+    const need = [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter((id) => id > 0);
     need.forEach((id) => {
       if (details[id]) return;
       api.video(id).then((d) => { if (alive) setDetails((m) => ({ ...m, [id]: d })); }).catch(() => {});
@@ -472,7 +480,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   /* 帖子不参与下载，标题变化也不需要补查缓存 */
   const titleDep = kind === "video" ? meta.title : "";
   useEffect(() => {
-    if (!curId) return;
+    // 允许 videoId = 0：没有任务记录且离线解析不到在线 ID 时，仅按标题播放本地缓存
+    if (curId == null) return;
     const lookupKey = `${curId}:${curEp}:${titleDep}:${playTry}`;
     const cachedLocal = localLookupRef.current[lookupKey];
     // 已命中本地缓存：直接播放本地文件（可能覆盖先前的在线地址）
@@ -489,7 +498,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           if (!alive) return;
           if (!info?.video_url) throw new Error("暂无播放地址");
           setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
-          addHistory(curId, curEp);
+          if (curId > 0) addHistory(curId, curEp);
         })
         .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
 
@@ -514,7 +523,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         localLookupRef.current[lookupKey] = url;
         if (url) {
           setPlayUrls((m) => ({ ...m, [playKey]: url }));
-          addHistory(curId, curEp);
+          if (curId > 0) addHistory(curId, curEp);
           return;
         }
         void loadOnline();

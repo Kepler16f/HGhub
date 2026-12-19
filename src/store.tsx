@@ -22,6 +22,10 @@ export type FeedContext = {
   startTime?: number;
   /** 标题兜底（下载管理进入的离线播放：详情接口不可用时展示任务标题） */
   fallbackTitle?: string;
+  /** 封面兜底（详情接口不可用时展示本地记录的封面） */
+  fallbackCover?: string;
+  /** 已下载集数兜底（详情接口不可用时选集列表仍可切换已下载的剧集） */
+  fallbackEpisodes?: number[];
 };
 
 export type Page =
@@ -34,7 +38,7 @@ export type Page =
   | { kind: "post"; key: string; id: number };
 
 export type PageInput =
-  | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number; fallbackTitle?: string }
+  | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number; fallbackTitle?: string; fallbackCover?: string; fallbackEpisodes?: number[] }
   | { kind: "channel"; cate: string; name: string }
   | { kind: "ranks" }
   | { kind: "settings" }
