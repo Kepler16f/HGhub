@@ -230,6 +230,13 @@ pub fn run() {
             download::download_task_resume,
             download::download_task_remove,
             download::download_episode_retry,
+            download::download_pause_all,
+            download::download_resume_all,
+            download::download_clear_records,
+            download::download_disk_scan,
+            download::download_delete_files,
+            download::download_open_dir,
+            download::download_library_upsert,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -106,6 +106,8 @@ button { cursor: pointer; font-family: inherit; }
 
 /* ——— 原生质感滚动条 ——— */
 .scroll-y { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--p-s4) transparent; }
+/* 嵌套滚动区域：滚到边界后继续滑动可带动外层一起滚动（contain 会锁死滚动链） */
+.scroll-y.scroll-chain { overscroll-behavior: auto; }
 .scroll-x { overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
 .scroll-x::-webkit-scrollbar { display: none; }
 .scroll-y::-webkit-scrollbar { width: 5px; }
@@ -131,6 +133,13 @@ html.theme-light .elev-3 { box-shadow: 0 10px 30px rgba(0,0,0,.1); }
 .clamp-1 { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
 .clamp-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .clamp-3 { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* ——— 下载进度条：下载中流光扫过，完成后静止 ——— */
+.dl-bar { position: relative; overflow: hidden; border-radius: 999px; background: var(--p-s4); }
+.dl-bar > i { position: relative; display: block; height: 100%; border-radius: inherit; background: var(--p-primary); transition: width .35s cubic-bezier(.2,0,0,1); overflow: hidden; }
+.dl-bar.is-active > i::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255,255,255,.45), transparent); animation: kf-dl-sheen 1.5s linear infinite; }
+@keyframes kf-dl-sheen { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) { .dl-bar.is-active > i::after { animation: none; } }
 
 .brand-grad { background: var(--p-primary); color: var(--p-on-primary); }
 .brand-text { color: var(--p-primary); }
