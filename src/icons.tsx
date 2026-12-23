@@ -110,3 +110,12 @@ export const IFileText = S(<><path d="M6.5 3.5h7.2l3.8 3.8v13.2H6.5z" /><path d=
 export const IInfo = S(<><circle cx="12" cy="12" r="8.5" /><path d="M12 11v5.2" /><circle cx="12" cy="8.1" r="0.9" fill="currentColor" stroke="none" /></>);
 
 export const IBroom = S(<><path d="M14.5 4.5 9 10" /><path d="m9.6 8.6 5.8 5.8" /><path d="M8.4 13.6c-2 1.1-3.2 2.9-3.6 5.4 2.5-.4 4.3-1.6 5.4-3.6" /><path d="m11.6 11.4-1.2 1.2" /></>);
+export const IFolder = S(<path d="M3.5 7.2a2 2 0 0 1 2-2h4.2l2 2.4h6.8a2 2 0 0 1 2 2v7.2a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z" />);
+export const IFolderOpen = S(<><path d="M3.5 8V6.2a2 2 0 0 1 2-2h3.6l2 2.2h6.4a2 2 0 0 1 2 2V10" /><path d="M3.5 10.2h16.2a1.5 1.5 0 0 1 1.45 1.9l-1.3 5.2a2 2 0 0 1-1.94 1.5H5.5a2 2 0 0 1-2-2Z" /></>);
+export const IExternal = S(<><path d="M14 4.5h5.5V10" /><path d="M19.5 4.5 11 13" /><path d="M18.5 13.5V18a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V6.5A1.5 1.5 0 0 1 6 5h4.5" /></>);
+export const ISort = S(<><path d="M7 4.5v15" /><path d="m4 7.5 3-3 3 3" /><path d="M17 19.5v-15" /><path d="m14 16.5 3 3 3-3" /></>);
+export const IBox = S(<rect x="3.5" y="3.5" width="17" height="17" rx="4.5" />);
+export const ICheckBox = S(<><rect x="3.5" y="3.5" width="17" height="17" rx="4.5" /><path d="m8.2 12.3 2.7 2.7 4.9-5.6" /></>);
+export const IWarn = S(<><path d="M12 4.2 3.2 19.4h17.6Z" /><path d="M12 10.2v4.2" /><circle cx="12" cy="16.8" r="0.9" fill="currentColor" stroke="none" /></>);
+export const ISpeed = S(<><path d="M4 17a8 8 0 1 1 16 0" /><path d="m12 13.5 4.2-4.2" /><circle cx="12" cy="14.2" r="1.4" fill="currentColor" stroke="none" /></>);
+export const IDrive = S(<><rect x="3" y="5" width="18" height="14" rx="3" /><path d="M3.5 13h17" /><circle cx="7" cy="16" r="0.9" fill="currentColor" stroke="none" /><path d="M12 16h4.5" /></>);

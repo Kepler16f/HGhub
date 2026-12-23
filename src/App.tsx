@@ -71,6 +71,7 @@ function StackPage({ page, onBack, wide, top, bottomInset }: {
     return (
       <Feed videoIds={page.videoIds} startIndex={page.index} title={page.title} kind={page.feedKind || "video"}
         startEp={page.startEp} startTime={page.startTime} fallbackTitle={page.fallbackTitle}
+        fallbackCover={page.fallbackCover} fallbackEpisodes={page.fallbackEpisodes}
         mode="context" active={top} bottomInset={bottomInset} onBack={onBack} />
     );
   }

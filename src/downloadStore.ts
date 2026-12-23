@@ -3,7 +3,7 @@
  * 注意：必须在应用启动时调用 initDownloadStore()（见 main.tsx），否则收不到进度。 */
 import { useSyncExternalStore } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { api } from "./api";
+import { api, type DiskScan } from "./api";
 
 export type DownloadEpisodeStatus = "pending" | "downloading" | "done" | "failed";
 export type DownloadTaskStatus = "queued" | "downloading" | "paused" | "done" | "error";
@@ -16,6 +16,8 @@ export type DownloadEpisode = {
   /** 累计失败重试次数（自动 + 手动） */
   attempts: number;
   error: string;
+  /** 该集已写入的字节数（下载中实时更新，完成后为文件大小） */
+  bytes?: number;
 };
 
 export type DownloadTask = {
@@ -34,6 +36,10 @@ export type DownloadTask = {
   updated_at: number;
   /** 最近一次解析下载地址所用的线路（origin），切换线路后会变化 */
   line?: string;
+  /** 封面地址（来自视频详情，用于卡片缩略图） */
+  cover?: string;
+  /** 当前下载速度（字节/秒，仅下载中有意义） */
+  speed?: number;
 };
 
 type Snapshot = { tasks: DownloadTask[]; ready: boolean; concurrency: number };
@@ -133,6 +139,7 @@ export async function startDownload(
   title: string,
   episodes?: number[],
   source?: { url?: string; ep?: number },
+  cover?: string,
 ): Promise<boolean> {
   ensureListening();
   let list = episodes ?? [];
@@ -140,17 +147,25 @@ export async function startDownload(
     // 兼容未传集数的旧调用：先拉详情拿全部集数
     const detail = await api.video(videoId);
     list = (detail.episodes || []).map((e) => e.ep_num);
+    if (!cover) cover = detail.cover || undefined;
   }
   if (!list.length) throw new Error("该剧暂无集数");
-  const res = await api.downloadSeries(videoId, title, list, source);
+  const res = await api.downloadSeries(videoId, title, list, source, cover);
   await refresh();
   return !!res?.id;
 }
 
-/** 暂停所有正在下载的任务（多任务并发时播放页浮层的「暂停」用它）。 */
+/** 暂停所有正在下载 / 排队中的任务（播放页浮层与下载管理页的「全部暂停」都用它）。 */
 export async function pauseAllTasks(): Promise<void> {
-  await api.downloadCancel();
+  await api.downloadPauseAll();
   await refresh();
+}
+
+/** 继续所有已暂停 / 有失败的任务。 */
+export async function resumeAllTasks(): Promise<number> {
+  const res = await api.downloadResumeAll();
+  await refresh();
+  return res?.resumed ?? 0;
 }
 
 export async function pauseTask(taskId: number): Promise<void> {
@@ -175,10 +190,62 @@ export async function removeTask(taskId: number): Promise<void> {
   await refresh();
 }
 
+/** 批量移除任务记录（只从下载列表移除，不删除本地文件与播放数据）。 */
+export async function clearRecords(ids?: number[]): Promise<number> {
+  const res = await api.downloadClearRecords(ids);
+  await refresh();
+  return res?.removed ?? 0;
+}
+
+/** 扫描下载目录（本地文件管理）。 */
+export async function scanDownloadDisk(): Promise<DiskScan> {
+  return api.downloadDiskScan();
+}
+
+/** 删除下载目录里的单集文件 / 整部文件夹（后端会同步任务记录）。 */
+export async function deleteDownloadFiles(paths: string[]): Promise<{ removed: number; failed: string[] }> {
+  const res = await api.downloadDeleteFiles(paths);
+  await refresh();
+  return res;
+}
+
+/** 用系统文件管理器打开下载目录（可传入其中的子目录 / 文件路径）。 */
+export async function openDownloadDir(path?: string): Promise<void> {
+  await api.downloadOpenDir(path);
+}
+
 /** 单集重试：只把这一集重新排队，其他集不受影响。 */
 export async function retryEpisode(taskId: number, ep: number): Promise<void> {
   await api.downloadEpisodeRetry(taskId, ep);
   await refresh();
+}
+
+/* ── 展示格式化 ─────────────────────────────────────────── */
+
+/** 字节数 → 人类可读（B / KB / MB / GB） */
+export function formatBytes(bytes: number | undefined): string {
+  const v = Number(bytes) || 0;
+  if (v <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let n = v;
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i += 1;
+  }
+  return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)} ${units[i]}`;
+}
+
+/** 速度（字节/秒）→ "1.2 MB/s"；无速度返回空串 */
+export function formatSpeed(bytesPerSec: number | undefined): string {
+  const v = Number(bytesPerSec) || 0;
+  return v > 0 ? `${formatBytes(v)}/s` : "";
+}
+
+/** 任务总字节：优先用后端统计，旧记录回退为各集字节求和 */
+export function taskBytes(task: DownloadTask): number {
+  const fromEpisodes = task.episodes.reduce((sum, e) => sum + (Number(e.bytes) || 0), 0);
+  return Math.max(fromEpisodes, 0);
 }
 
 /** 任务整体进度（0~100）：已完成集数 + 当前集的分片进度。 */
