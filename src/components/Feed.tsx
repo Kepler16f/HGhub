@@ -492,15 +492,21 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // 已有在线地址，或确认过没有缓存：无需再次解析
     if (cachedLocal === "" || playUrls[playKey]) return;
     let alive = true;
-    const loadOnline = () =>
-      api.play(curId, curEp)
+    const loadOnline = () => {
+      // 纯本地离线播放（videoId = 0）没有在线 ID，本地缓存不可用时直接报错，不发起无效请求
+      if (curId <= 0) {
+        setErr("本地缓存不可用");
+        return;
+      }
+      void api.play(curId, curEp)
         .then((info) => {
           if (!alive) return;
           if (!info?.video_url) throw new Error("暂无播放地址");
           setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
-          if (curId > 0) addHistory(curId, curEp);
+          addHistory(curId, curEp);
         })
         .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
+    };
 
     // 吃瓜帖子不参与下载，维持在线播放
     if (kind !== "video") {

@@ -332,9 +332,10 @@ pub fn bind(app: &AppHandle) {
                     let safe = sanitize(&t.title);
                     for e in &mut t.episodes {
                         if e.status == "done" {
-                            let file = folder.join(format!("{safe}_第{}集.mp4", e.ep));
-                            if let Ok(meta) = std::fs::metadata(&file) {
-                                e.bytes = meta.len();
+                            if let Some(file) = find_episode_file(&folder, &safe, e.ep) {
+                                if let Ok(meta) = std::fs::metadata(&file) {
+                                    e.bytes = meta.len();
+                                }
                             }
                         }
                     }
@@ -904,7 +905,8 @@ fn reset_speed(task: &mut DownloadTask) {
     task.sample_bytes = 0;
 }
 
-fn report_progress(app: &AppHandle, task_id: u64, ep: u32, segment: u32, total: u32) {
+/// 同时更新分片进度、已写入字节数与速度采样（合并上报，避免双倍 emit_tasks）。
+fn report_progress(app: &AppHandle, task_id: u64, ep: u32, segment: u32, total: u32, bytes: u64) {
     {
         let mut m = lock();
         if let Some(t) = m.tasks.iter_mut().find(|t| t.id == task_id) {
@@ -914,25 +916,11 @@ fn report_progress(app: &AppHandle, task_id: u64, ep: u32, segment: u32, total: 
             if let Some(e) = t.episodes.iter_mut().find(|e| e.ep == ep) {
                 e.segments = segment;
                 e.segments_total = total;
+                e.bytes = bytes;
             }
             t.updated_at = now_ts();
             let total_bytes = task_bytes(t);
             update_speed(t, total_bytes, now_ms());
-        }
-    }
-    emit_tasks(app);
-}
-
-/// 上报当前集的已写入字节数（分片写盘后调用，用于速度与大小展示）。
-fn report_bytes(app: &AppHandle, task_id: u64, ep: u32, bytes: u64) {
-    {
-        let mut m = lock();
-        if let Some(t) = m.tasks.iter_mut().find(|t| t.id == task_id) {
-            if let Some(e) = t.episodes.iter_mut().find(|e| e.ep == ep) {
-                e.bytes = bytes;
-            }
-            let total = task_bytes(t);
-            update_speed(t, total, now_ms());
         }
     }
     emit_tasks(app);
@@ -1302,8 +1290,7 @@ async fn download_episode(
             return Err(e.to_string());
         }
     }
-    report_progress(app, task_id, ep, 0, total as u32);
-    report_bytes(app, task_id, ep, written);
+    report_progress(app, task_id, ep, 0, total as u32, written);
 
     // 自适应并发：慢线路/代理会限制同时连接数，固定 8 路会把每一路都拖过超时线。
     // 多任务并发时每个任务只开 2 路（3 个任务≈6 路），避免任务之间互相抢带宽。
@@ -1465,8 +1452,7 @@ async fn download_episode(
             next_write += 1;
             // 进度事件按批上报，避免每个分片都推整份任务列表
             if next_write == total || next_write % 8 == 0 {
-                report_progress(app, task_id, ep, next_write as u32, total as u32);
-                report_bytes(app, task_id, ep, written);
+                report_progress(app, task_id, ep, next_write as u32, total as u32, written);
             }
         }
     };
@@ -1476,8 +1462,7 @@ async fn download_episode(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
-    report_progress(app, task_id, ep, total as u32, total as u32);
-    report_bytes(app, task_id, ep, written);
+    report_progress(app, task_id, ep, total as u32, total as u32, written);
     std::fs::rename(&tmp_path, &file_path).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1530,39 +1515,39 @@ pub async fn download_local_path(
     ep: u32,
     title: Option<String>,
 ) -> Result<Option<Value>, String> {
-    // 1. 任务记录命中（文件名规则与下载时一致：{剧名}_第{集}集.mp4）
-    let from_task = {
-        let m = lock();
-        m.tasks
-            .iter()
-            .find(|t| t.video_id == video_id && t.episodes.iter().any(|e| e.ep == ep && e.status == "done"))
-            .map(|t| (PathBuf::from(&t.folder), t.title.clone()))
-    };
-    if let Some((folder, task_title)) = from_task {
-        let path = folder.join(format!("{}_第{ep}集.mp4", sanitize(&task_title)));
-        if path.is_file() {
-            return Ok(Some(local_play_entry(&path)));
+    // 1. 任务记录命中（video_id <= 0 属于无在线 ID 的纯本地播放，跳过 ID 匹配以免误撞）
+    if video_id > 0 {
+        let from_task = {
+            let m = lock();
+            m.tasks
+                .iter()
+                .find(|t| t.video_id == video_id && t.episodes.iter().any(|e| e.ep == ep && e.status == "done"))
+                .map(|t| (PathBuf::from(&t.folder), t.title.clone()))
+        };
+        if let Some((folder, task_title)) = from_task {
+            if let Some(path) = find_episode_file(&folder, &sanitize(&task_title), ep) {
+                return Ok(Some(local_play_entry(&path)));
+            }
         }
-    }
-    // 2. 下载库命中：任务记录已移除但播放数据仍在，按原目录定位文件
-    let from_library = {
-        let m = lock();
-        m.library
-            .iter()
-            .find(|e| e.video_id == video_id)
-            .map(|e| (PathBuf::from(&e.folder), e.title.clone()))
-    };
-    if let Some((folder, lib_title)) = from_library {
-        let path = folder.join(format!("{}_第{ep}集.mp4", sanitize(&lib_title)));
-        if path.is_file() {
-            return Ok(Some(local_play_entry(&path)));
+        // 2. 下载库命中：任务记录已移除但播放数据仍在，按原目录定位文件
+        let from_library = {
+            let m = lock();
+            m.library
+                .iter()
+                .find(|e| e.video_id == video_id)
+                .map(|e| (PathBuf::from(&e.folder), e.title.clone()))
+        };
+        if let Some((folder, lib_title)) = from_library {
+            if let Some(path) = find_episode_file(&folder, &sanitize(&lib_title), ep) {
+                return Ok(Some(local_play_entry(&path)));
+            }
         }
     }
     // 3. 按标题扫描磁盘（下载记录被移除但文件仍在的情况）
     if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
         let safe = sanitize(&title);
-        let path = get_dir(&app).join(&safe).join(format!("{safe}_第{ep}集.mp4"));
-        if path.is_file() {
+        let folder = get_dir(&app).join(&safe);
+        if let Some(path) = find_episode_file(&folder, &safe, ep) {
             return Ok(Some(local_play_entry(&path)));
         }
     }
@@ -1783,6 +1768,27 @@ pub async fn download_series(
     Ok(json!({ "id": id }))
 }
 
+/// 校验下载库目录：必须真实存在、是目录且严格位于下载根目录内（拒绝 `..` 未规范化路径）。
+fn checked_library_folder(root_canon: &Path, raw: &str) -> Result<PathBuf, String> {
+    let folder_canon = std::fs::canonicalize(raw).map_err(|_| "目录不存在".to_string())?;
+    if !folder_canon.is_dir() || folder_canon == root_canon || !folder_canon.starts_with(root_canon) {
+        return Err("只能记录下载目录内的文件夹".into());
+    }
+    Ok(folder_canon)
+}
+
+/// 将 canonicalize 后的路径转为可持久化的字符串（Windows 下剥离 `\\?\` 前缀以兼容 `same_folder` 与界面展示）。
+fn display_canon_path(path: &Path) -> String {
+    let s = path.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    s
+}
+
 /// 保存 / 更新某个已下载目录的播放元数据。
 /// 用于「没有任务记录的残留文件夹」通过搜索补全信息后写回下载库，之后即可播放与检查更新。
 #[tauri::command]
@@ -1801,12 +1807,9 @@ pub async fn download_library_upsert(
     }
     let root = get_dir(&app);
     let _ = create_folder(&root);
-    let root_canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let folder_canon =
-        std::fs::canonicalize(&folder).unwrap_or_else(|_| PathBuf::from(&folder));
-    if folder_canon == root_canon || !folder_canon.starts_with(&root_canon) {
-        return Err("只能记录下载目录内的文件夹".into());
-    }
+    let root_canon = std::fs::canonicalize(&root).map_err(|_| "下载目录不可用".to_string())?;
+    let folder_canon = checked_library_folder(&root_canon, &folder)?;
+    let normalized_folder = display_canon_path(&folder_canon);
     // 封面只接受普通 HTTP(S) 地址
     let cover = cover
         .map(|c| c.trim().to_string())
@@ -1818,7 +1821,7 @@ pub async fn download_library_upsert(
         .unwrap_or_default();
     {
         let mut m = lock();
-        upsert_library(&mut m, video_id, &title, &cover, &folder);
+        upsert_library(&mut m, video_id, &title, &cover, &normalized_folder);
     }
     persist();
     Ok(())
@@ -2039,7 +2042,19 @@ pub async fn download_clear_records(
     }
     persist();
     emit_tasks(&app);
+    ensure_workers(&app);
     Ok(json!({ "removed": removed }))
+}
+
+/// 定位单集本地视频文件（与 `parse_episode_from_name` 口径一致：优先 `.mp4`，其次 `.ts`）。
+fn find_episode_file(folder: &Path, safe_title: &str, ep: u32) -> Option<PathBuf> {
+    for ext in ["mp4", "ts"] {
+        let path = folder.join(format!("{safe_title}_第{ep}集.{ext}"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// 从文件名解析集数：`{剧名}_第{集}集.mp4`。
@@ -2227,31 +2242,65 @@ pub async fn download_delete_files(app: AppHandle, paths: Vec<String>) -> Result
                 continue;
             }
         };
-        // 删除目标涉及正在写入的任务：先请求暂停，避免边写边删
+        // 删除目标涉及正在写入的任务：先请求暂停并等待 worker 真正退出，避免边写边删
         let affected: Vec<u64> = {
             let m = lock();
             m.tasks
                 .iter()
                 .filter(|t| {
-                    let folder = std::fs::canonicalize(&t.folder)
-                        .unwrap_or_else(|_| PathBuf::from(&t.folder));
+                    let folder = match std::fs::canonicalize(&t.folder) {
+                        Ok(p) => p,
+                        Err(_) => return same_folder(&t.folder, &raw),
+                    };
                     target == folder || target.starts_with(&folder) || folder.starts_with(&target)
                 })
-                .filter(|t| t.status == "downloading" || t.status == "queued")
+                .filter(|t| t.status == "downloading" || t.status == "queued" || m.running.contains(&t.id))
                 .map(|t| t.id)
                 .collect()
         };
         if !affected.is_empty() {
-            let mut m = lock();
-            for id in &affected {
-                if m.running.contains(id) && !m.cancel.contains(id) {
-                    m.cancel.push(*id);
+            let running_affected: Vec<u64> = {
+                let mut m = lock();
+                let mut running_ids = Vec::new();
+                for id in &affected {
+                    if m.running.contains(id) {
+                        running_ids.push(*id);
+                        if !m.cancel.contains(id) {
+                            m.cancel.push(*id);
+                        }
+                    }
                 }
-            }
-            for t in m.tasks.iter_mut().filter(|t| affected.contains(&t.id)) {
-                t.status = "paused".into();
-                reset_speed(t);
-                t.updated_at = now_ts();
+                for t in m.tasks.iter_mut().filter(|t| affected.contains(&t.id)) {
+                    t.status = "paused".into();
+                    reset_speed(t);
+                    t.updated_at = now_ts();
+                }
+                running_ids
+            };
+            // 最多等待 5s 让受影响 worker 收尾退出；超时则拒绝删除，防止并发写盘冲突或状态回写
+            if !running_affected.is_empty() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let still_running = {
+                        let m = lock();
+                        running_affected.iter().any(|id| m.running.contains(id))
+                    };
+                    if !still_running {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        failed.push(format!("{raw}：该剧仍在停止下载中，请稍后重试"));
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                let still_running = {
+                    let m = lock();
+                    running_affected.iter().any(|id| m.running.contains(id))
+                };
+                if still_running {
+                    continue;
+                }
             }
         }
         let result = if target.is_dir() {
@@ -2276,8 +2325,7 @@ pub async fn download_delete_files(app: AppHandle, paths: Vec<String>) -> Result
                 if e.status != "done" {
                     continue;
                 }
-                let file = folder.join(format!("{safe}_第{}集.mp4", e.ep));
-                if !file.is_file() {
+                if find_episode_file(&folder, &safe, e.ep).is_none() {
                     e.status = "pending".into();
                     e.bytes = 0;
                     e.segments = 0;
@@ -2306,31 +2354,39 @@ pub async fn download_delete_files(app: AppHandle, paths: Vec<String>) -> Result
 /// 只允许打开下载根目录内的路径，防止前端传入任意路径。
 #[tauri::command]
 pub async fn download_open_dir(app: AppHandle, path: Option<String>) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    let root = get_dir(&app);
-    create_folder(&root)?;
-    let target = match path.filter(|p| !p.trim().is_empty()) {
-        Some(raw) => {
-            let t = std::fs::canonicalize(&raw).map_err(|_| "目录不存在".to_string())?;
-            let r = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-            if t != r && !t.starts_with(&r) {
-                return Err("只能打开下载目录内的路径".into());
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, path);
+        return Err("当前平台暂不支持打开下载目录".into());
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let root = get_dir(&app);
+        create_folder(&root)?;
+        let target = match path.filter(|p| !p.trim().is_empty()) {
+            Some(raw) => {
+                let t = std::fs::canonicalize(&raw).map_err(|_| "目录不存在".to_string())?;
+                let r = std::fs::canonicalize(&root).map_err(|_| "下载目录不可用".to_string())?;
+                if t != r && !t.starts_with(&r) {
+                    return Err("只能打开下载目录内的路径".into());
+                }
+                t
             }
-            t
-        }
-        None => root,
-    };
-    let dir = if target.is_file() {
-        target
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| target.clone())
-    } else {
-        target
-    };
-    app.opener()
-        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
-        .map_err(|e| format!("打开下载目录失败：{e}"))
+            None => root,
+        };
+        let dir = if target.is_file() {
+            target
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| target.clone())
+        } else {
+            target
+        };
+        app.opener()
+            .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+            .map_err(|e| format!("打开下载目录失败：{e}"))
+    }
 }
 
 #[cfg(test)]
@@ -2512,6 +2568,33 @@ mod tests {
         std::fs::write(&outside, b"x").unwrap();
         assert!(checked_delete_target(&root_canon, &outside.to_string_lossy()).is_err());
         let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_folder_must_stay_inside_download_root_and_exist() {
+        let root = std::env::temp_dir().join(format!("hghub-lib-test-{}", std::process::id()));
+        let sub = root.join("剧名");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("剧名_第1集.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let root_canon = std::fs::canonicalize(&root).unwrap();
+
+        // 目录内真实子目录允许记录
+        let ok = checked_library_folder(&root_canon, &sub.to_string_lossy()).unwrap();
+        assert!(!display_canon_path(&ok).starts_with(r"\\?\"));
+        // 根目录本身、文件、不存在的路径及带 `..` 的越界路径必须拒绝
+        assert!(checked_library_folder(&root_canon, &root.to_string_lossy()).is_err());
+        assert!(checked_library_folder(&root_canon, &file.to_string_lossy()).is_err());
+        let traversal = format!("{}/../nonexistent-outside-{}", root.to_string_lossy(), std::process::id());
+        assert!(checked_library_folder(&root_canon, &traversal).is_err());
+        // 同名 .ts 兜底定位与 .mp4 优先口径一致
+        let ts_file = sub.join("剧名_第2集.ts");
+        std::fs::write(&ts_file, b"x").unwrap();
+        assert_eq!(find_episode_file(&sub, "剧名", 1), Some(file));
+        assert_eq!(find_episode_file(&sub, "剧名", 2), Some(ts_file));
+        assert_eq!(find_episode_file(&sub, "剧名", 3), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

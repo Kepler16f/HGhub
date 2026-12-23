@@ -117,6 +117,7 @@ function ProgressBar({ pct, active, color }: { pct: number; active?: boolean; co
 /** 任务缩略图：有封面显示封面，无封面 / 加载失败显示剧名首字 */
 function TaskThumb({ task, size = 54 }: { task: DownloadTask; size?: number }) {
   const [broken, setBroken] = useState(false);
+  useEffect(() => { setBroken(false); }, [task.cover]);
   const title = task.title || `视频 ${task.video_id}`;
   const initial = title.trim().charAt(0) || "剧";
   const hasCover = !!task.cover && !broken;
@@ -144,6 +145,7 @@ function TaskThumb({ task, size = 54 }: { task: DownloadTask; size?: number }) {
 /** 本地文件文件夹缩略图：有封面显示封面，无封面显示文件夹图标 */
 function FolderThumb({ coverUrl, tone, size = 40 }: { coverUrl?: string; tone: "tracked" | "orphan"; size?: number }) {
   const [broken, setBroken] = useState(false);
+  useEffect(() => { setBroken(false); }, [coverUrl]);
   const show = !!coverUrl && !broken;
   return (
     <div className={`relative shrink-0 rounded-(--r-sm) overflow-hidden flex items-center justify-center ${
