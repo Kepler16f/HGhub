@@ -134,24 +134,217 @@ chmod +x HGhub_1.3.1_*.AppImage
 
 ---
 
-## 💻 本地开发与云端构建
+## 💻 本地开发与构建指南
+
+### 0. 通用环境与前端命令
+
+| 依赖 | 版本 / 说明 |
+| --- | --- |
+| Node.js | **22+**（CI 使用 Node 22） |
+| pnpm | **10+**（`corepack enable` 启用） |
+| Rust | **1.90+**（通过 `rustup` 安装 stable 工具链） |
+| Tauri CLI | 由 `pnpm install` 安装（`@tauri-apps/cli` 2.10.1） |
 
 ```bash
-# 基础依赖：Node.js 22+、pnpm 10+、Rust 1.90+
+# 安装前端依赖（首次）
 corepack enable
 pnpm install
 
-# 本地调试热重载
-pnpm dev             # 前端热重载
-pnpm macos:dev       # macOS 桌面端本地调试热重载
+# 仅前端开发 / 类型检查 / 构建
+pnpm dev          # Vite 热重载，地址 http://localhost:1420
+pnpm build        # tsc --noEmit + tsc --project tsconfig.tests.json + vite build
+pnpm preview      # 预览前端生产构建
 
-# 本地打包出包
-pnpm macos:build:arm64       # macOS Apple Silicon
-pnpm macos:build:x64         # macOS Intel
-pnpm linux:build             # Linux (deb + AppImage)
+# 本地测试
+pnpm test:api-loading
+pnpm test:playback
+# 首次运行浏览器测试如缺少 Chromium：
+pnpm exec playwright-core install chromium
 ```
 
-云端出包：通过 GitHub Actions 提供的专用工作流（`Build macOS Release`、`Build Linux`、`Build Desktop ARM64`、`Build iOS IPA`），一键在云端全自动编译并输出对应平台的安装包。
+> **自动更新签名说明**：`src-tauri/tauri.macos.conf.json` 和 `src-tauri/tauri.windows.conf.json` 开启了 `createUpdaterArtifacts: true`，而 `src-tauri/tauri.conf.json` 已内置 updater 公钥。按这两个配置构建前需设置与公钥匹配的签名私钥环境变量（与 CI Secrets 同名）：
+>
+> ```bash
+> # macOS / Linux
+> export TAURI_SIGNING_PRIVATE_KEY="<私钥文件路径或私钥内容>"
+> export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="<私钥密码，无密码可留空>"
+> ```
+> ```powershell
+> # Windows PowerShell
+> $env:TAURI_SIGNING_PRIVATE_KEY = "<私钥文件路径或私钥内容>"
+> $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<私钥密码，无密码可留空>"
+> ```
+> 仅在本地调试打包、不需要自动更新签名产物时，可临时将对应配置里的 `createUpdaterArtifacts` 改为 `false`。通用无签名命令 `pnpm app:build`（`tauri build --no-sign`）只跳过系统代码签名，不会跳过 updater 产物签名。
+
+---
+
+### 1. Windows（x64 / ARM64）
+
+**环境准备**：Windows 10/11、Visual Studio 2022 Build Tools（安装「使用 C++ 的桌面开发」与 Windows SDK）、WebView2 Runtime（Windows 11 通常自带）、Rust MSVC 工具链。
+
+```powershell
+pnpm install
+
+# 目标架构（按需添加）
+rustup target add x86_64-pc-windows-msvc      # x64
+rustup target add aarch64-pc-windows-msvc     # Windows on ARM (WoA)
+
+# 本地开发热重载（当前主机架构）
+pnpm app:dev                                  # 等价于 pnpm tauri dev
+
+# 本地构建：NSIS 安装包 + 更新包（与 CI 一致）
+$env:TAURI_SIGNING_PRIVATE_KEY = "<私钥文件路径或内容>"
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "<私钥密码，可留空>"
+pnpm tauri build --config src-tauri/tauri.windows.conf.json                              # x64
+pnpm tauri build --config src-tauri/tauri.windows.conf.json --target aarch64-pc-windows-msvc  # ARM64（WoA）
+```
+
+**产物路径**：`src-tauri/target/release/bundle/nsis/*.exe`（ARM64 在 `src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/*.exe`）；可执行文件在 `src-tauri/target/<target>/release/huangguo-client.exe`（CI 会将其打包成便携版 `*_portable.zip`）。
+
+---
+
+### 2. macOS（Apple Silicon / Intel / Universal）
+
+**环境准备**：macOS + Xcode Command Line Tools（`xcode-select --install`）+ Rust stable。
+
+```bash
+pnpm install
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+# 本地开发热重载（使用 macOS 标题栏专用配置）
+pnpm macos:dev                                # tauri dev --config src-tauri/tauri.macos.conf.json
+
+# 生成更新包签名所需环境变量（生成 .app.tar.gz / .sig 时需要）
+export TAURI_SIGNING_PRIVATE_KEY="<私钥文件路径或私钥内容>"
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="<私钥密码，可留空>"
+
+# 本地构建 DMG / .app / 更新包
+pnpm macos:build                              # 当前本机原生架构
+pnpm macos:build:arm64                        # Apple Silicon（aarch64-apple-darwin）
+pnpm macos:build:x64                          # Intel（x86_64-apple-darwin）
+pnpm macos:build:universal                    # 通用双架构（universal-apple-darwin）
+
+# 或使用一键打包脚本（自动添加对应 Rust 目标）
+chmod +x scripts/build-macos.sh
+./scripts/build-macos.sh                      # 当前原生架构
+./scripts/build-macos.sh arm64                # Apple Silicon
+./scripts/build-macos.sh x64                  # Intel
+./scripts/build-macos.sh universal            # 通用双架构
+```
+
+**产物路径**：`src-tauri/target/<target>/release/bundle/dmg/*.dmg`、`.../bundle/macos/*.app`（原生架构构建位于 `src-tauri/target/release/bundle/...`）。
+
+---
+
+### 3. Linux（x64 / ARM64）
+
+**环境准备（Debian / Ubuntu 示例，与 CI 一致）**：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev \
+  build-essential pkg-config libssl-dev patchelf libfuse2 xdg-utils \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+```
+
+```bash
+pnpm install
+
+# 本地开发热重载
+pnpm app:dev                                  # 等价于 pnpm tauri dev
+
+# 本地构建 deb + AppImage（与 CI / Release 一致）
+pnpm tauri build --bundles deb appimage
+```
+
+ARM64（aarch64）在 ARM64 机器或 `ubuntu-22.04-arm` runner 上执行同一条命令即可原生构建，无需额外交叉编译参数。  
+**产物路径**：`src-tauri/target/release/bundle/deb/*.deb`、`src-tauri/target/release/bundle/appimage/*.AppImage`。
+
+---
+
+### 4. Android（arm64 / armv7 / x86_64）
+
+**环境准备（与 CI 一致）**：
+- **JDK 17**（建议 Temurin 17）；
+- Android SDK：`platform-tools`、`platforms;android-36`、`build-tools;36.0.0`、`ndk;28.2.13676358`；
+- 环境变量：`ANDROID_HOME` / `ANDROID_SDK_ROOT`、`NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358`、`JAVA_HOME`；
+- Rust 目标：`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`；
+- 真机或模拟器（开发调试时使用）。
+
+```bash
+pnpm install
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+# 如尚未安装 Android SDK 组件（需要 Android cmdline-tools 中的 sdkmanager）：
+sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+export ANDROID_HOME="$HOME/Android/Sdk"           # 按实际 SDK 路径调整
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+
+# 首次生成 Android 工程（src-tauri/gen/android 不入库）
+pnpm android:init                             # 等价于 pnpm tauri android init
+# CI 非交互写法：pnpm tauri android init --ci
+# 同步安卓图标并补齐存储权限（beforeBuildCommand 会自动执行，也可手动运行）
+pnpm android:icons
+
+# 本地开发热重载（先连接真机或启动模拟器）
+pnpm android:dev                              # tauri android dev
+
+# 本地构建 APK
+pnpm android:build                            # tauri android build
+# 与 CI 一致：按 ABI 分包编译 release APK
+pnpm tauri android build --apk --split-per-abi --target aarch64 armv7 x86_64
+```
+
+**签名说明**：CI 发布流程使用 Secrets `ANDROID_KEY_BASE64`、`ANDROID_KEY_ALIAS`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_PASSWORD`，通过 Android SDK `apksigner` 对 release APK 签名并重命名为 `HGhub_<版本>_<abi>.apk`；本地调试构建可使用 Android 默认 debug 签名。  
+**产物路径**：`src-tauri/gen/android/app/build/outputs/apk/.../*.apk`（按 ABI 分包后分别位于对应 ABI 子目录）。
+
+---
+
+### 5. iOS（IPA）
+
+**环境准备**：macOS + Xcode 及命令行工具 + Rust 目标 `aarch64-apple-ios`、`aarch64-apple-ios-sim`。真机调试需要在 Xcode 中配置 Apple 开发者团队与签名证书；构建免签名 `.ipa` 不需要证书。
+
+```bash
+pnpm install
+xcode-select --install                        # 已安装 Xcode 可跳过
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+# 首次生成 iOS Xcode 工程（src-tauri/gen/apple 不入库）
+pnpm tauri ios init --ci
+
+# 本地开发调试（连接设备 / 模拟器；真机需配置签名团队）
+pnpm tauri ios dev
+# 或初始化后直接用 Xcode 打开工程
+pnpm tauri ios dev --open
+
+# 构建免签名 IPA（与 CI 一致的脚本；生成 artifacts/HGhub_<版本>_ios.ipa）
+bash scripts/build-ios-unsigned.sh 1.3.1
+# 或自动读取 package.json 版本
+bash scripts/build-ios-unsigned.sh "$(node -p "require('./package.json').version")"
+```
+
+> 本地构建免签名 IPA 前，请先按 `.github/workflows/build-ios.yml` 中「初始化 iOS Xcode 工程」步骤向 `src-tauri/gen/apple/**/Info.plist` 写入横竖屏方向与 ATS（`NSAppTransportSecurity`）配置；CI 已自动执行该步骤。  
+> **产物路径**：`artifacts/HGhub_<版本>_ios.ipa`。
+
+---
+
+### 6. 云端构建（GitHub Actions）
+
+无需本地安装各平台工具链，可在 Actions 页面手动运行（`workflow_dispatch`）或推送对应 tag 自动构建：
+
+| 工作流 | 触发方式 | 构建内容 / 产物 |
+| --- | --- | --- |
+| `Release`（`release.yml`） | 推送 `v*` tag 或手动 | 一次性构建 Windows x64/ARM64、Linux x64/ARM64、Android 分 ABI APK、macOS arm64/x64/universal、iOS IPA，并生成 `latest.json` 发布 Release |
+| `Build macOS Release`（`build-macos.yml`） | 推送到 `main` 或手动 | macOS arm64 / x64 的 DMG 与更新包 |
+| `Build Linux`（`build-linux.yml`） | 手动 | Linux x64（deb + AppImage） |
+| `Build Desktop ARM64 (Linux & Windows)`（`build-desktop-arm64.yml`） | 手动（可选 `all` / `windows-arm64` / `linux-arm64`） | Linux ARM64 deb/AppImage、Windows ARM64 setup + portable zip |
+| `Build iOS IPA`（`build-ios.yml`） | 推送 `v*-ios` tag 或手动 | 免签名 iOS IPA（`artifacts/HGhub_<版本>_ios.ipa`） |
+| `Playback diagnostics`（`playback.yml`） | 手动（可指定场景） | 运行 `pnpm test:playback` 并上传播放诊断测试产物 |
+
+构建前请确认仓库 Secrets 已配置：`TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，以及 Android 签名所需的 `ANDROID_KEY_BASE64`、`ANDROID_KEY_ALIAS`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_PASSWORD`。
 
 ---
 

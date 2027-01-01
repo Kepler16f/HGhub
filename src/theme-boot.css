@@ -1,0 +1,6 @@
+/* 首屏防闪底色：在 JS/CSS 主体加载前由 <link> 阻塞渲染应用主题背景色，
+ * 与 index.html 头部的主题预置脚本（hghub_theme）配套。
+ * 独立成文件而非内联 <style>：绕开 Vite 在 Windows 下盘符大小写不一致时
+ * html 内联代理路径匹配失败的问题（vitejs/vite#16324），保证任意 shell 下都能构建。 */
+html,body{background:#1a1a1a}
+html.theme-light,html.theme-light body{background:#f3f3f3}

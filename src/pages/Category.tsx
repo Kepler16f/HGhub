@@ -169,10 +169,24 @@ function PreviewStatus({ name, loading, error, onRetry }: { name: string; loadin
 }
 
 /* ================= 频道详情页 ================= */
+
+type SortKey = "最新" | "最热" | "高分";
+
+/** 按当前标签排序。JS sort 是稳定排序：指标并列时保持接口返回顺序，同一批内顺序确定。
+ *  「最新」原样返回（接口分页本身就是最新序）。 */
+function sortCards(cards: VideoCard[], sort: SortKey): VideoCard[] {
+  if (sort === "最热") return [...cards].sort((a, b) => (b.hot || 0) - (a.hot || 0));
+  if (sort === "高分") return [...cards].sort((a, b) => (b.score || 0) - (a.score || 0));
+  return cards;
+}
+
 export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: string; onBack: () => void; wide: boolean }) {
   const { push } = useStore();
-  const [sort, setSort] = useState<"最新" | "最热" | "高分">("最新");
+  const [sort, setSort] = useState<SortKey>("最新");
+  /** 接口原始顺序（分页只追加），用于切换排序时整体重排 */
   const [items, setItems] = useState<VideoCard[]>([]);
+  /** 展示列表：翻页只追加，已展示卡片的位置永远不变 */
+  const [shown, setShown] = useState<VideoCard[]>([]);
   const [page, setPage] = useState(0);
   const [pages, setPages] = useState(1);
   const [loading, setLoading] = useState(false);
@@ -182,6 +196,8 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
   /* 分页状态放进 ref：供触底观察器回调读取最新值，避免观察器随页码变化反复重建 */
   const pager = useRef({ page: 0, pages: 1 });
   pager.current = { page, pages };
+  /* 当前排序放进 ref：翻页请求在途时用户切换标签，追加时也能按最新标签排序 */
+  const sortRef = useRef<SortKey>("最新");
 
   const loadMore = useCallback(async () => {
     if (busy.current) return;
@@ -192,9 +208,19 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
     try {
       const next = cur + 1;
       const res = await api.category(cate, next, 20);
-      setItems((prev) => {
+      const fresh = res?.items || [];
+      const dedupe = (prev: VideoCard[]) => {
         const seen = new Set(prev.map((x) => x.id));
-        return [...prev, ...(res?.items || []).filter((x) => !seen.has(x.id))];
+        return fresh.filter((x) => !seen.has(x.id));
+      };
+      setItems((prev) => [...prev, ...dedupe(prev)]);
+      /* 修复翻页错乱：不再对已加载的全部内容整体重排（那会让已展示的视频在
+         翻页时整体换位），改为把新的一页按当前标签整页排好后**追加**到尾部，
+         已展示卡片的位置保持不变。切换标签时的整体重排只在用户主动点击时发生。 */
+      const current = sortRef.current;
+      setShown((prev) => {
+        const batch = dedupe(prev);
+        return [...prev, ...(current === "最新" ? batch : sortCards(batch, current))];
       });
       setPage(next);
       setPages(res?.pagination?.pages || next);
@@ -206,6 +232,15 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
       setLoading(false);
     }
   }, [cate]);
+
+  /** 切换排序标签：对已加载内容整体重排一次（用户主动操作）；
+   *  之后的翻页只把新页按该标签追加到尾部，不再打乱已有顺序。 */
+  const pickSort = (next: SortKey) => {
+    if (next === sort) return;
+    sortRef.current = next;
+    setSort(next);
+    setShown(sortCards(items, next));
+  };
 
   const loadMoreRef = useRef(loadMore);
   loadMoreRef.current = loadMore;
@@ -225,11 +260,6 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
     return () => io.disconnect();
   }, []);
 
-  /* 「最新」沿用接口返回顺序（分页本身就是最新序），保证翻页只追加、不插队；
-     只有用户显式选择「最热 / 高分」时才在本地重排。 */
-  const sorted = sort === "最新" ? items : [...items].sort((a, b) =>
-    sort === "最热" ? (b.hot || 0) - (a.hot || 0) : (b.score || 0) - (a.score || 0));
-
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">
       <div className="shrink-0 bg-s1" style={{ paddingTop: "var(--sat, 0px)" }}>
@@ -243,15 +273,15 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
         </div>
         <div className="px-4 pb-3 flex gap-2">
           {(["最新", "最热", "高分"] as const).map((s) => (
-            <button key={s} onClick={() => setSort(s)}
+            <button key={s} onClick={() => pickSort(s)}
               className={`px-4 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${sort === s ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
               style={sort === s ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>{s}</button>
           ))}
         </div>
       </div>
       <div className="flex-1 scroll-y px-4 pt-3 pb-8">
-        {sorted.length ? (
-          <Masonry videos={sorted} wide={wide} onOpen={(v) => push({ kind: "feed", videoIds: sorted.map((x) => x.id), index: sorted.findIndex((x) => x.id === v.id), title: name })} />
+        {shown.length ? (
+          <Masonry videos={shown} wide={wide} onOpen={(v) => push({ kind: "feed", videoIds: shown.map((x) => x.id), index: shown.findIndex((x) => x.id === v.id), title: name })} />
         ) : err ? (
           <Empty icon={<IGrid size={26} />} title="加载失败" sub={err} action="重试" onAction={loadMore} />
         ) : (
@@ -259,7 +289,7 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
         )}
         <div ref={sentinel} className="h-10" />
         {loading && <div className="flex justify-center py-3"><div className="w-6 h-6 spinner" /></div>}
-        {!loading && page >= pages && sorted.length > 0 && (
+        {!loading && page >= pages && shown.length > 0 && (
           <div className="text-center text-[10.5px] text-dim py-3">— 已经到底啦 —</div>
         )}
       </div>
