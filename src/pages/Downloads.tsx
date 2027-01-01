@@ -1,14 +1,20 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useStore } from "../store";
-import { CloseBtn, Empty, Modal } from "../components/ui";
-import { api, cover, hostOf, isMobile, type DiskEpisode, type DiskScan, type DiskSeries } from "../api";
+import { CloseBtn, Empty, Modal, Sheet } from "../components/ui";
+import { api, hostOf, isAndroid, isMobile, type DiskEpisode, type DiskScan, type DiskSeries } from "../api";
 import {
-  clearRecords, deleteDownloadFiles, formatBytes, formatSpeed, openDownloadDir, pauseAllTasks, pauseTask,
+  clearRecords, deleteDownloadFiles, formatBytes, formatSpeed, getDownloadTasks, openDownloadDir, pauseAllTasks, pauseTask,
   refreshDownloadTasks, removeTask, resumeAllTasks, resumeTask, retryEpisode,
   scanDownloadDisk, setConcurrency, startDownload, taskBytes, taskDoneCount, taskFailedEpisodes, taskPercent,
   useDownloadConcurrency, useDownloadTasks,
-  type DownloadEpisodeStatus, type DownloadTask, type DownloadTaskStatus,
+  type DownloadTask, type DownloadTaskStatus,
 } from "../downloadStore";
+import {
+  detailEpisodeNums, EPISODE_META, FolderThumb, fmtDate, formatEpRanges, folderKey, normPath, samePath,
+  ProgressBar, STATUS_META, Thumb,
+  type UpdateCheckProgress, type UpdateCheckSummary, type UpdateHint,
+} from "../downloadShared";
+import AndroidDownloads, { type AndroidDownloadsCtrl } from "./AndroidDownloads";
 import {
   IBack, IBox, IBroom, ICheckBox, IChevronDown, IChevronUp, IDownload, IDrive, IExternal, IEye, IFolder,
   IFolderOpen, IPauseF, IPlayF, IRefresh, ISettings, ISort, ISpeed, ITrash, IWarn,
@@ -16,14 +22,6 @@ import {
 
 type Filter = "all" | "active" | "done" | "error" | "files";
 type SortKey = "recent" | "name" | "size";
-
-const STATUS_META: Record<DownloadTaskStatus, { label: string; cls: string; bar: string }> = {
-  queued: { label: "排队中", cls: "text-cyan bg-cyan/12", bar: "var(--p-primary)" },
-  downloading: { label: "下载中", cls: "text-primary bg-primary/14", bar: "var(--p-primary)" },
-  paused: { label: "已暂停", cls: "text-mut bg-s3", bar: "var(--p-dim)" },
-  done: { label: "已完成", cls: "text-mint bg-mint/12", bar: "var(--p-success)" },
-  error: { label: "有失败", cls: "text-danger bg-danger/12", bar: "var(--p-danger)" },
-};
 
 const STATUS_ORDER: Record<DownloadTaskStatus, number> = {
   downloading: 0,
@@ -33,68 +31,8 @@ const STATUS_ORDER: Record<DownloadTaskStatus, number> = {
   done: 4,
 };
 
-const EPISODE_META: Record<DownloadEpisodeStatus, { dot: string }> = {
-  pending: { dot: "bg-dim/50" },
-  downloading: { dot: "bg-primary" },
-  done: { dot: "bg-mint" },
-  failed: { dot: "bg-danger" },
-};
-
 const SORT_LABEL: Record<SortKey, string> = { recent: "最近", name: "名称", size: "大小" };
 const SORT_NEXT: Record<SortKey, SortKey> = { recent: "name", name: "size", size: "recent" };
-
-/** 统一路径分隔符与末尾斜杠，用于任务目录与磁盘扫描结果匹配 */
-const normPath = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
-const samePath = (a: string, b: string) => normPath(a).toLowerCase() === normPath(b).toLowerCase();
-/** 剧集更新提示 / 检查中状态的 key（按目录归一化，任务与本地文件夹共用） */
-const folderKey = (folder: string) => normPath(folder).toLowerCase();
-
-/** 集数压缩显示：[13,14,15,17] → "13-15、17" */
-function formatEpRanges(eps: number[]): string {
-  const sorted = Array.from(new Set(eps)).sort((a, b) => a - b);
-  const parts: string[] = [];
-  let i = 0;
-  while (i < sorted.length) {
-    let j = i;
-    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j] + 1) j += 1;
-    parts.push(i === j ? String(sorted[i]) : `${sorted[i]}-${sorted[j]}`);
-    i = j + 1;
-  }
-  return parts.join("、");
-}
-
-/** 从视频详情里取全部可下载集数：优先 episodes 列表，缺失时用总集数兜底 */
-function detailEpisodeNums(detail: {
-  episodes?: { ep_num: number }[];
-  episode_count?: number;
-  total_episodes?: number;
-}): number[] {
-  const eps = (detail.episodes || []).map((e) => Number(e.ep_num)).filter((n) => n > 0);
-  if (eps.length) return Array.from(new Set(eps)).sort((a, b) => a - b);
-  const n = Math.max(Number(detail.episode_count) || 0, Number(detail.total_episodes) || 0);
-  return Array.from({ length: n }, (_, i) => i + 1);
-}
-
-/** 某部已下载剧集检查到的新剧集提示 */
-type UpdateHint = {
-  key: string;
-  videoId: number;
-  title: string;
-  cover: string;
-  newEps: number[];
-};
-
-/** 秒级时间戳 → "MM-DD HH:mm"（跨年显示完整日期） */
-function fmtDate(ts: number): string {
-  if (!ts) return "—";
-  const d = new Date(ts * 1000);
-  const now = new Date();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mi = String(d.getMinutes()).padStart(2, "0");
-  return d.getFullYear() === now.getFullYear() ? `${mm}-${dd} ${hh}:${mi}` : `${d.getFullYear()}-${mm}-${dd}`;
-}
 
 type ConfirmState = {
   title: string;
@@ -105,64 +43,6 @@ type ConfirmState = {
 };
 
 /* ——— 小组件 ——— */
-
-function ProgressBar({ pct, active, color }: { pct: number; active?: boolean; color?: string }) {
-  return (
-    <div className={`dl-bar h-1.5 ${active ? "is-active" : ""}`}>
-      <i style={{ width: `${Math.min(100, Math.max(0, pct))}%`, background: color || "var(--p-primary)" }} />
-    </div>
-  );
-}
-
-/** 任务缩略图：有封面显示封面，无封面 / 加载失败显示剧名首字 */
-function TaskThumb({ task, size = 54 }: { task: DownloadTask; size?: number }) {
-  const [broken, setBroken] = useState(false);
-  useEffect(() => { setBroken(false); }, [task.cover]);
-  const title = task.title || `视频 ${task.video_id}`;
-  const initial = title.trim().charAt(0) || "剧";
-  const hasCover = !!task.cover && !broken;
-  return (
-    <div className="relative shrink-0 rounded-(--r-sm) overflow-hidden bg-s3" style={{ width: size, height: size }}>
-      {hasCover ? (
-        <>
-          <div className="absolute inset-0 shimmer" />
-          <img src={cover(task.cover)} alt="" loading="lazy" draggable={false} onError={() => setBroken(true)}
-            className="absolute inset-0 w-full h-full object-cover" />
-        </>
-      ) : (
-        <div className="absolute inset-0 flex items-center justify-center bg-pc text-on-pc font-bold"
-          style={{ fontSize: Math.round(size * 0.36) }}>{initial}</div>
-      )}
-      {task.status === "downloading" && (
-        <div className="absolute inset-0 bg-black/35 flex items-center justify-center">
-          <span className="w-5 h-5 spinner" />
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** 本地文件文件夹缩略图：有封面显示封面，无封面显示文件夹图标 */
-function FolderThumb({ coverUrl, tone, size = 40 }: { coverUrl?: string; tone: "tracked" | "orphan"; size?: number }) {
-  const [broken, setBroken] = useState(false);
-  useEffect(() => { setBroken(false); }, [coverUrl]);
-  const show = !!coverUrl && !broken;
-  return (
-    <div className={`relative shrink-0 rounded-(--r-sm) overflow-hidden flex items-center justify-center ${
-      tone === "tracked" ? "bg-primary/12 text-primary" : "bg-amber/12 text-amber"
-    }`} style={{ width: size, height: size }}>
-      {show ? (
-        <>
-          <div className="absolute inset-0 shimmer" />
-          <img src={cover(coverUrl)} alt="" loading="lazy" draggable={false} onError={() => setBroken(true)}
-            className="absolute inset-0 w-full h-full object-cover" />
-        </>
-      ) : (
-        <IFolder size={Math.round(size * 0.45)} />
-      )}
-    </div>
-  );
-}
 
 function Stat({ label, value, accent }: { label: string; value: string; accent?: boolean }) {
   return (
@@ -221,9 +101,14 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
   const [openFolders, setOpenFolders] = useState<Set<string>>(new Set());
   const [dlDir, setDlDir] = useState("");
 
-  /* 检查新剧集：正在检查的目录 key，以及发现的新剧集提示（按目录 key 存储） */
-  const [checkingKey, setCheckingKey] = useState<string | null>(null);
+  /* 检查更新：统一检查全部视频，结果按目录 key 存储；可更新列表默认全选后一键下载 */
   const [updates, setUpdates] = useState<Record<string, UpdateHint>>({});
+  const [checkingAll, setCheckingAll] = useState<UpdateCheckProgress | null>(null);
+  const [lastCheck, setLastCheck] = useState<UpdateCheckSummary | null>(null);
+  const [updateSheetOpen, setUpdateSheetOpen] = useState(false);
+  const [updatePicked, setUpdatePicked] = useState<Set<string>>(new Set());
+  /** 同步防重入标记：checkAll 启动后、state 尚未刷新前的连续点击也只跑一次 */
+  const checkAllRunning = useRef(false);
 
   /* 弹窗 */
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
@@ -237,7 +122,7 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
   const closeConfirm = () => setConfirmOpen(false);
 
   /* 通用异步动作包装：执行期间禁用按钮，失败弹 toast */
-  const run = async (key: string, action: () => Promise<void>, failMsg: string) => {
+  const run = async (key: string, action: () => Promise<unknown>, failMsg: string) => {
     if (pending) return;
     setPending(key);
     try {
@@ -249,12 +134,13 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
     }
   };
 
-  const loadDisk = async (silent = false): Promise<void> => {
+  const loadDisk = async (silent = false): Promise<DiskScan | null> => {
     if (!silent) setDiskLoading(true);
     try {
       const res = await scanDownloadDisk();
       setDisk(res);
       setDiskError("");
+      return res;
     } catch (e) {
       // 记录错误供「本地文件」页展示（静默刷新失败时由调用方忽略）
       if (!silent) setDiskError((e as Error).message || "扫描下载目录失败");
@@ -300,14 +186,19 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
   const activeCount = tasks.filter((t) => t.status === "downloading" || t.status === "queued").length;
   const finished = tasks.filter((t) => t.status === "done").length;
   const errorCount = tasks.filter((t) => t.status === "error").length;
-  const unfinished = tasks.filter((t) => t.status === "downloading" || t.status === "queued" || t.status === "paused").length;
+  /** 未完成：下载中 / 排队 / 暂停 / 有失败都算，避免失败任务从「未完成」标签里消失 */
+  const unfinished = tasks.filter(
+    (t) => t.status === "downloading" || t.status === "queued" || t.status === "paused" || t.status === "error",
+  ).length;
   const resumableCount = tasks.filter(
     (t) => (t.status === "paused" || t.status === "error") && t.episodes.some((e) => e.status === "pending" || e.status === "failed"),
   ).length;
   const totalSpeed = tasks.reduce((sum, t) => sum + (t.status === "downloading" ? Number(t.speed) || 0 : 0), 0);
 
   const filtered = useMemo(() => {
-    if (filter === "active") return tasks.filter((t) => t.status === "downloading" || t.status === "queued" || t.status === "paused");
+    if (filter === "active") {
+      return tasks.filter((t) => t.status === "downloading" || t.status === "queued" || t.status === "paused" || t.status === "error");
+    }
     if (filter === "done") return tasks.filter((t) => t.status === "done");
     if (filter === "error") return tasks.filter((t) => t.status === "error");
     return tasks;
@@ -482,6 +373,8 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
         const res = await deleteDownloadFiles([s.path]);
         await loadDisk(true).catch(() => {});
         if (res.failed?.length) throw new Error(res.failed[0]);
+        const k = folderKey(s.folder);
+        setUpdates((prev) => { if (!prev[k]) return prev; const next = { ...prev }; delete next[k]; return next; });
         toast("已删除整个文件夹", "ok");
       }, "删除失败"),
     });
@@ -512,6 +405,14 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
         const res = await deleteDownloadFiles(paths);
         await loadDisk(true).catch(() => {});
         if (res.failed?.length) throw new Error(res.failed[0]);
+        const removedKeys = new Set(paths.map((p) => folderKey(p)));
+        (disk?.series || []).forEach((s) => { if (paths.includes(s.path)) removedKeys.add(folderKey(s.folder)); });
+        setUpdates((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          removedKeys.forEach((k) => { if (next[k]) { delete next[k]; changed = true; } });
+          return changed ? next : prev;
+        });
         toast("已清理残留文件", "ok");
       }, "清理失败"),
     });
@@ -558,75 +459,233 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
     }, "打开失败");
   };
 
-  /** 下载检查到的新剧集（确认弹窗） */
-  const askDownloadNewEps = (hint: UpdateHint) => {
-    openConfirm({
-      title: `发现 ${hint.newEps.length} 集新剧集`,
-      message: `《${hint.title}》更新了第 ${formatEpRanges(hint.newEps)} 集，是否加入下载队列？`,
-      confirmLabel: `下载 ${hint.newEps.length} 集`,
-      onConfirm: () => run(`update:${hint.videoId}`, async () => {
-        const queued = await startDownload(hint.videoId, hint.title, hint.newEps, undefined, hint.cover);
-        setUpdates((prev) => { const next = { ...prev }; delete next[hint.key]; return next; });
-        await loadDisk(true).catch(() => {});
-        toast(queued ? `已加入下载队列：第 ${formatEpRanges(hint.newEps)} 集` : "这些剧集已在下载队列中", queued ? "ok" : "info");
-      }, "加入下载队列失败"),
-    });
+  /* ——— 统一检查更新 / 一键更新所选 ——— */
+
+  const updateList = useMemo(
+    () => Object.values(updates).sort((a, b) => b.newEps.length - a.newEps.length || a.title.localeCompare(b.title, "zh-CN")),
+    [updates],
+  );
+  const updateEpsTotal = useMemo(() => updateList.reduce((sum, h) => sum + h.newEps.length, 0), [updateList]);
+  const pickedUpdates = updateList.filter((h) => updatePicked.has(h.key));
+  const pickedUpdateEps = pickedUpdates.reduce((sum, h) => sum + h.newEps.length, 0);
+  const updatesAllPicked = updateList.length > 0 && updateList.every((h) => updatePicked.has(h.key));
+
+  /** 打开可更新列表：保留上次勾选（过滤已失效条目），不再每次打开都重置为全选；
+   *  首次打开时的全选由 checkAllUpdates 结束时预置 */
+  const openUpdateSheet = () => {
+    if (checkingAll) { toast("正在检查更新，请稍候", "info"); return; }
+    const keys = Object.keys(updates);
+    if (!keys.length) return;
+    setUpdatePicked((prev) => new Set(keys.filter((k) => prev.has(k))));
+    setUpdateSheetOpen(true);
   };
 
-  /** 手动检查该剧是否更新了可下载的新剧集（对比在线集数与本地已下载 / 任务中已有的集数） */
-  const checkSeriesUpdate = (opts: { folder: string; videoId: number; title: string; cover?: string; diskSeries?: DiskSeries }) => {
-    const key = folderKey(opts.folder);
-    if (checkingKey) return;
+  const toggleUpdatePicked = (key: string) => setUpdatePicked((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+
+  const toggleAllUpdates = () => {
+    setUpdatePicked(updatesAllPicked ? new Set() : new Set(updateList.map((h) => h.key)));
+  };
+
+  /** 收集全部检查目标：任务 + 本地文件夹按目录去重合并 */
+  const collectUpdateTargets = (diskSnapshot: DiskScan | null) => {
+    const map = new Map<string, {
+      key: string; folder: string; videoId: number; title: string; cover: string; diskSeries?: DiskSeries;
+    }>();
+    tasks.forEach((t) => {
+      const key = folderKey(t.folder);
+      if (!key || map.has(key)) return;
+      map.set(key, {
+        key,
+        folder: t.folder,
+        videoId: Number(t.video_id) || 0,
+        title: t.title || `视频 ${t.video_id}`,
+        cover: t.cover || "",
+      });
+    });
+    (diskSnapshot?.series || []).forEach((s) => {
+      const key = folderKey(s.folder);
+      if (!key) return;
+      const existing = map.get(key);
+      if (existing) {
+        if (!existing.videoId && s.video_id) existing.videoId = s.video_id;
+        if (!existing.cover && s.cover) existing.cover = s.cover;
+        existing.diskSeries = s;
+      } else {
+        map.set(key, {
+          key,
+          folder: s.folder,
+          videoId: Number(s.video_id) || 0,
+          title: s.title,
+          cover: s.cover || "",
+          diskSeries: s,
+        });
+      }
+    });
+    return [...map.values()];
+  };
+
+  /** 一键检查全部已下载 / 任务中视频的更新（并发 4 个，结果汇总到统一可更新列表） */
+  const checkAllUpdates = () => {
+    if (checkAllRunning.current || checkingAll || pending) return;
+    checkAllRunning.current = true;
     void (async () => {
-      setCheckingKey(key);
       try {
-        let videoId = opts.videoId;
-        let cover = opts.cover || "";
-        const title = opts.title;
-        if (videoId <= 0) {
-          const ds = opts.diskSeries || disk?.series.find((s) => samePath(s.folder, opts.folder));
-          if (!ds) throw new Error("找不到对应的本地文件夹");
-          const meta = await lookupFolderMeta(ds);
-          videoId = meta.videoId;
-          cover = meta.cover;
+        // 先进入检查态，目录扫描期间按钮也有反馈并防止重复触发
+        setCheckingAll({ done: 0, total: 0, failed: 0 });
+        let diskSnapshot = disk;
+        if (!diskSnapshot) {
+          try { diskSnapshot = await loadDisk(true); } catch { /* 目录扫描失败时只检查任务 */ }
         }
-        const detail = await api.video(videoId);
-        const allEps = detailEpisodeNums(detail);
-        if (!allEps.length) throw new Error("该剧暂无可下载的集数信息");
-        const latestCover = detail.cover || cover;
-        // 补全封面等播放数据（标题保持与本地文件名一致，避免找不到缓存文件）
-        if (latestCover) {
-          void api.downloadLibraryUpsert(videoId, title, latestCover, opts.folder).catch(() => {});
-          applySeriesMetaToDisk(opts.folder, { videoId, title, cover: latestCover });
-        }
-        const known = new Set<number>();
-        tasks.filter((t) => samePath(t.folder, opts.folder)).forEach((t) => t.episodes.forEach((e) => known.add(e.ep)));
-        disk?.series.filter((s) => samePath(s.folder, opts.folder)).forEach((s) => s.episodes.forEach((f) => known.add(f.ep)));
-        const newEps = allEps.filter((ep) => !known.has(ep));
-        if (!newEps.length) {
-          setUpdates((prev) => { const next = { ...prev }; delete next[key]; return next; });
-          toast("已是最新，没有可下载的新剧集", "ok");
+        const targets = collectUpdateTargets(diskSnapshot);
+        if (!targets.length) {
+          setCheckingAll(null);
+          toast("还没有可检查的已下载视频", "info");
           return;
         }
-        const hint: UpdateHint = { key, videoId, title, cover: latestCover, newEps };
-        setUpdates((prev) => ({ ...prev, [key]: hint }));
-        askDownloadNewEps(hint);
+        const total = targets.length;
+        const snapshotTasks = tasks;
+        const snapshotDisk = diskSnapshot;
+        let done = 0;
+        let failed = 0;
+        let failedSample = "";
+        const nextUpdates: Record<string, UpdateHint> = {};
+        setCheckingAll({ done: 0, total, failed: 0 });
+        setUpdateSheetOpen(false);
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < total) {
+            const target = targets[cursor++];
+            try {
+              let videoId = target.videoId;
+              let cover = target.cover;
+              const title = target.title;
+              if (videoId <= 0) {
+                const ds = target.diskSeries || snapshotDisk?.series.find((s) => samePath(s.folder, target.folder));
+                if (!ds) throw new Error("找不到对应的本地文件夹");
+                const meta = await lookupFolderMeta(ds);
+                videoId = meta.videoId;
+                cover = meta.cover;
+              }
+              const detail = await api.video(videoId);
+              const allEps = detailEpisodeNums(detail);
+              if (!allEps.length) throw new Error("该剧暂无可下载的集数信息");
+              const latestCover = detail.cover || cover;
+              // 补全封面等播放数据（标题保持与本地文件名一致，避免找不到缓存文件）
+              if (latestCover) {
+                void api.downloadLibraryUpsert(videoId, title, latestCover, target.folder).catch(() => {});
+                applySeriesMetaToDisk(target.folder, { videoId, title, cover: latestCover });
+              }
+              const known = new Set<number>();
+              snapshotTasks.filter((t) => samePath(t.folder, target.folder)).forEach((t) => t.episodes.forEach((e) => known.add(e.ep)));
+              snapshotDisk?.series.filter((s) => samePath(s.folder, target.folder)).forEach((s) => s.episodes.forEach((f) => known.add(f.ep)));
+              const newEps = allEps.filter((ep) => !known.has(ep));
+              if (newEps.length) {
+                nextUpdates[target.key] = { key: target.key, videoId, title, cover: latestCover, newEps };
+              }
+            } catch (e) {
+              failed += 1;
+              if (!failedSample) failedSample = (e as Error).message || "检查更新失败";
+            }
+            done += 1;
+            setCheckingAll({ done, total, failed });
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, total) }, () => worker()));
+        // 检查期间可能删除过文件夹 / 移除过记录：以最新快照过滤，避免复活已删除条目的更新提示
+        const freshDisk = await loadDisk(true).catch(() => null);
+        const aliveFolders = new Set<string>();
+        getDownloadTasks().forEach((t) => { const k = folderKey(t.folder); if (k) aliveFolders.add(k); });
+        (freshDisk || snapshotDisk || disk)?.series.forEach((s) => { const k = folderKey(s.folder); if (k) aliveFolders.add(k); });
+        const found = Object.values(nextUpdates).filter((h) => aliveFolders.has(h.key));
+        const eps = found.reduce((sum, h) => sum + h.newEps.length, 0);
+        const foundMap: Record<string, UpdateHint> = {};
+        found.forEach((h) => { foundMap[h.key] = h; });
+        setUpdates(foundMap);
+        setLastCheck({ at: Date.now(), updatable: found.length, failed });
+        setCheckingAll(null);
+        setUpdatePicked(new Set(found.map((h) => h.key)));
+        const failedNote = failed ? `（另有 ${failed} 部检查失败）` : "";
+        if (found.length) {
+          setUpdateSheetOpen(true);
+          toast(`发现 ${found.length} 部可更新，共 ${eps} 集${failedNote}`, "ok");
+        } else if (failed) {
+          toast(failed === total
+            ? `检查更新失败${failedSample ? `：${failedSample}` : ""}`
+            : `检查完成：没有可更新剧集，${failed} 部检查失败`, "info");
+        } else {
+          toast(`全部已是最新（已检查 ${total} 部）`, "ok");
+        }
       } catch (e) {
+        setCheckingAll(null);
         toast((e as Error).message || "检查更新失败", "info");
       } finally {
-        setCheckingKey(null);
+        checkAllRunning.current = false;
       }
     })();
   };
 
-  /** 已发现新剧集的提示条（任务卡 / 详情 / 本地文件夹共用） */
+  /** 一键更新所选：按可更新列表逐部加入下载队列（默认全选，可取消不想下载的） */
+  const downloadPickedUpdates = () => {
+    const chosen = updateList.filter((h) => updatePicked.has(h.key));
+    if (!chosen.length) { toast("请选择要更新的剧集", "info"); return; }
+    void run("update-download", async () => {
+      if (isAndroid) {
+        try {
+          const granted = await api.downloadPermissionCheck();
+          if (!granted) {
+            await api.downloadPermissionRequest();
+            toast("请在系统设置中开启「所有文件访问」权限后重试", "info");
+            return;
+          }
+        } catch { /* 权限检查失败时交给下载命令自行报错 */ }
+      }
+      let ok = 0;
+      let eps = 0;
+      let skipped = 0;
+      let failed = 0;
+      let lastErr = "";
+      for (const hint of chosen) {
+        try {
+          const queued = await startDownload(hint.videoId, hint.title, hint.newEps, undefined, hint.cover);
+          if (queued) { ok += 1; eps += hint.newEps.length; } else { skipped += 1; }
+          setUpdates((prev) => { if (!prev[hint.key]) return prev; const next = { ...prev }; delete next[hint.key]; return next; });
+          setUpdatePicked((prev) => {
+            if (!prev.has(hint.key)) return prev;
+            const next = new Set(prev);
+            next.delete(hint.key);
+            return next;
+          });
+        } catch (e) {
+          failed += 1;
+          lastErr = (e as Error).message || "加入下载队列失败";
+        }
+      }
+      await loadDisk(true).catch(() => {});
+      if (!failed) setUpdateSheetOpen(false);
+      const parts: string[] = [];
+      if (ok) parts.push(`已加入 ${ok} 部（${eps} 集）`);
+      if (skipped) parts.push(`${skipped} 部已在队列中`);
+      if (failed) parts.push(`${failed} 部失败`);
+      toast(
+        parts.length ? `更新：${parts.join("，")}${failed && lastErr ? ` · ${lastErr}` : ""}` : "没有可更新的剧集",
+        failed ? "info" : "ok",
+      );
+    }, "一键更新失败");
+  };
+
+  /** 已发现可更新剧集的提示徽标（任务卡 / 详情 / 本地文件夹共用），点击打开统一更新列表 */
   const renderUpdateHint = (folder: string) => {
     const hint = updates[folderKey(folder)];
     if (!hint) return null;
     return (
-      <button onClick={(e) => { e.stopPropagation(); askDownloadNewEps(hint); }}
+      <button onClick={(e) => { e.stopPropagation(); openUpdateSheet(); }}
         className="mt-2 inline-flex items-center gap-1.5 h-7 px-2.5 rounded-(--r-ctl) bg-amber/14 text-amber text-[10.5px] font-semibold pressable">
-        <IDownload size={11} />发现 {hint.newEps.length} 集新剧集 · 立即下载
+        <IDownload size={11} />可更新 {hint.newEps.length} 集 · 查看
       </button>
     );
   };
@@ -730,6 +789,26 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
         </button>
       </div>
 
+      {/* 统一检查更新：不再在每个子列表里单独点「检查更新」 */}
+      <div className="mt-2.5 flex items-center gap-2 flex-wrap">
+        <button disabled={!!checkingAll || !!pending} onClick={checkAllUpdates}
+          className="inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-(--r-ctl) bg-primary/14 text-[11.5px] font-semibold text-primary pressable disabled:opacity-50">
+          <IRefresh size={12} className={checkingAll ? "animate-spin" : ""} />
+          {checkingAll ? (checkingAll.total > 0 ? `正在检查 ${checkingAll.done}/${checkingAll.total}` : "正在检查…") : "检查全部更新"}
+        </button>
+        {updateList.length > 0 && (
+          <button onClick={openUpdateSheet} disabled={!!checkingAll}
+            className="inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-(--r-ctl) bg-amber/14 text-[11.5px] font-semibold text-amber pressable disabled:opacity-50">
+            <IDownload size={11} />一键更新（{updateList.length} 部 · {updateEpsTotal} 集）
+          </button>
+        )}
+        {lastCheck && !checkingAll && updateList.length === 0 && (
+          <span className={`text-[10.5px] ${lastCheck.failed ? "text-amber" : "text-mint"}`}>
+            {lastCheck.failed ? `${lastCheck.failed} 部检查失败` : "检查完成 · 全部已是最新"}
+          </span>
+        )}
+      </div>
+
       {(activeCount > 0 || resumableCount > 0) && (
         <div className="mt-2.5 flex items-center gap-2">
           {activeCount > 0 && (
@@ -790,8 +869,6 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
     const done = taskDoneCount(task);
     const failed = taskFailedEpisodes(task).length;
     const diskFolder = disk?.series.find((s) => samePath(s.folder, task.folder));
-    const key = folderKey(task.folder);
-    const checking = checkingKey === key;
     return (
       <div>
         <div className="flex items-center gap-1.5 mb-1.5">
@@ -802,11 +879,6 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
           <button onClick={() => openTaskPage(task)}
             className="shrink-0 inline-flex items-center gap-1 h-6 px-2 rounded-(--r-ctl) bg-s3 text-[10.5px] text-on/80 pressable">
             <IEye size={11} />打开页面
-          </button>
-          <button disabled={!!checkingKey || !!pending}
-            onClick={() => checkSeriesUpdate({ folder: task.folder, videoId: task.video_id, title: task.title, cover: task.cover })}
-            className="shrink-0 inline-flex items-center gap-1 h-6 px-2 rounded-(--r-ctl) bg-s3 text-[10.5px] text-primary pressable disabled:opacity-50">
-            <IRefresh size={11} className={checking ? "animate-spin" : ""} />{checking ? "检查中" : "检查更新"}
           </button>
         </div>
         <div className="rounded-(--r-sm) bg-s3/40 divide-y divide-on/6 max-h-[300px] scroll-y scroll-chain">
@@ -894,7 +966,7 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
               {checked ? <ICheckBox size={19} /> : <IBox size={19} />}
             </span>
           )}
-          <TaskThumb task={task} size={54} />
+          <Thumb coverUrl={task.cover} title={title} size={54} active={downloading} />
           <div className="flex-1 min-w-0">
             <div className="flex items-start gap-2">
               <div className="flex-1 min-w-0 text-[13.5px] font-semibold text-on leading-snug clamp-2">{title}</div>
@@ -1024,7 +1096,7 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
     return (
       <div className="p-5">
         <div className="flex items-start gap-4">
-          <TaskThumb task={task} size={92} />
+          <Thumb coverUrl={task.cover} title={title} size={92} active={downloading} />
           <div className="flex-1 min-w-0">
             <div className="text-[18px] font-bold text-on leading-snug break-words">{title}</div>
             <div className="flex items-center gap-2 mt-2 flex-wrap">
@@ -1160,8 +1232,6 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
             sub="已下载的剧集会按剧名保存在下载目录里，可在这里查看占用空间并删除不需要的内容" />
         ) : series.map((s) => {
           const open = openFolders.has(s.path);
-          const key = folderKey(s.folder);
-          const checking = checkingKey === key;
           return (
             <div key={s.path} className="rounded-(--r-lg) bg-s2 p-3.5 mb-2.5">
               <div className="flex items-start gap-3 cursor-pointer" onClick={() => toggleFolder(s.path)}>
@@ -1208,16 +1278,11 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
                       className="shrink-0 inline-flex items-center gap-1 h-6 px-2 rounded-(--r-ctl) bg-s3 text-[10.5px] text-on/80 pressable disabled:opacity-50">
                       <IEye size={11} />打开页面
                     </button>
-                    <button disabled={!!checkingKey || !!pending}
-                      onClick={() => checkSeriesUpdate({ folder: s.folder, videoId: s.video_id, title: s.title, cover: s.cover, diskSeries: s })}
-                      className="shrink-0 inline-flex items-center gap-1 h-6 px-2 rounded-(--r-ctl) bg-s3 text-[10.5px] text-primary pressable disabled:opacity-50">
-                      <IRefresh size={11} className={checking ? "animate-spin" : ""} />{checking ? "检查中" : "检查更新"}
-                    </button>
                   </div>
                   {!s.tracked && (
                     <div className="mb-2 flex items-start gap-1.5 text-[10.5px] text-amber/90 leading-relaxed">
                       <IWarn size={13} className="shrink-0 mt-0.5" />
-                      <span>该文件夹没有对应的下载任务记录，仍可播放、打开页面或检查更新；也可直接删除释放空间。</span>
+                      <span>该文件夹没有对应的下载任务记录，仍可播放、打开页面；也可直接删除释放空间。</span>
                     </div>
                   )}
                   <div className="rounded-(--r-sm) bg-s3/40 divide-y divide-on/6 max-h-[300px] scroll-y scroll-chain">
@@ -1318,97 +1383,265 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
     </div>
   );
 
-  return (
-    <div className="absolute inset-0 bg-bg flex flex-col">
-      {header}
+  /* ——— 可更新剧集选择面板（桌面用居中弹窗 / 移动端用底部弹层） ——— */
 
-      {desktop ? (
-        <div className="flex-1 min-h-0 flex flex-col w-full max-w-[1280px] mx-auto px-4 pt-3 pb-4">
-          {renderOverview()}
-          {renderTabs()}
-          {filter === "files" ? (
-            <div className="flex-1 min-h-0 scroll-y pr-1 -mr-1 pb-2 max-w-[860px] w-full">{renderDiskView()}</div>
-          ) : (
-            <div className="flex-1 min-h-0 flex gap-4">
-              <div className="w-[400px] xl:w-[440px] shrink-0 min-h-0 scroll-y pr-1 -mr-1 pb-2">
-                {renderTaskList()}
-              </div>
-              <div className="flex-1 min-w-0 min-h-0 scroll-y rounded-(--r-lg) bg-s1 elev-1">
-                {renderTaskDetail()}
-              </div>
+  const renderUpdatePanel = () => (
+    <div className="flex flex-col h-full min-h-0">
+      <div className="shrink-0 px-4 pt-2 pb-3">
+        <div className="flex items-center gap-2.5">
+          <span className="w-9 h-9 rounded-full bg-amber/14 text-amber flex items-center justify-center shrink-0">
+            <IDownload size={16} />
+          </span>
+          <div className="flex-1 min-w-0">
+            <div className="text-[14.5px] font-bold text-on leading-tight">可更新剧集</div>
+            <div className="text-[10.5px] text-mut mt-0.5 truncate">
+              {updateList.length ? `发现 ${updateList.length} 部 · 共 ${updateEpsTotal} 集新剧集，默认全选` : "暂无可更新剧集"}
             </div>
-          )}
+          </div>
+          <CloseBtn onClick={() => setUpdateSheetOpen(false)} />
         </div>
-      ) : (
-        <div className="flex-1 min-h-0 scroll-y px-4 pt-3 pb-10">
-          {renderOverview()}
-          {renderTabs()}
-          {filter === "files" ? renderDiskView() : renderTaskList()}
+        <div className="flex items-center gap-2 mt-3">
+          <button onClick={toggleAllUpdates} disabled={!updateList.length}
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-(--r-ctl) bg-s3 text-[11.5px] font-semibold text-on/85 pressable disabled:opacity-50">
+            {updatesAllPicked ? <ICheckBox size={15} className="text-primary" /> : <IBox size={15} />}
+            {updatesAllPicked ? "取消全选" : "全选"}
+          </button>
+          <span className="text-[11px] text-mut truncate">
+            已选 <b className="text-on tabular-nums">{pickedUpdates.length}</b> 部 · {pickedUpdateEps} 集
+          </span>
+          <button disabled={!!checkingAll || !!pending} onClick={checkAllUpdates}
+            className="ml-auto shrink-0 inline-flex items-center gap-1 text-[11px] text-primary pressable disabled:opacity-50">
+            <IRefresh size={11} className={checkingAll ? "animate-spin" : ""} />
+            {checkingAll ? (checkingAll.total > 0 ? `检查中 ${checkingAll.done}/${checkingAll.total}` : "正在检查…") : "重新检查"}
+          </button>
         </div>
-      )}
-
-      {selectMode && renderBatchBar()}
-
-      {/* 确认弹窗：移除记录 / 删除本地文件等危险操作统一二次确认 */}
-      <Modal open={confirmOpen} onClose={() => { if (!pending) closeConfirm(); }} width={360}>
-        {confirm && (
-          <div className="p-5">
-            <div className="text-[15px] font-bold text-on leading-snug">{confirm.title}</div>
-            <div className="text-[12px] text-mut mt-2 leading-relaxed whitespace-pre-line">{confirm.message}</div>
-            <div className="mt-5 flex flex-col gap-2">
-              <button disabled={!!pending}
-                onClick={() => {
-                  const c = confirm;
-                  closeConfirm();
-                  void c.onConfirm();
-                }}
-                className={`w-full h-10 rounded-(--r-ctl) text-[12.5px] font-bold pressable disabled:opacity-50 ${
-                  confirm.danger ? "bg-danger text-on-danger" : "bg-primary text-on-primary"
-                }`}>
-                {confirm.confirmLabel}
-              </button>
-              <button disabled={!!pending} onClick={closeConfirm}
-                className="w-full h-9 rounded-(--r-ctl) text-[12px] text-mut pressable disabled:opacity-50">取消</button>
-            </div>
+      </div>
+      <div className="flex-1 min-h-0 scroll-y px-4 pb-2">
+        {updateList.length ? updateList.map((hint) => {
+          const on = updatePicked.has(hint.key);
+          return (
+            <button key={hint.key} onClick={() => toggleUpdatePicked(hint.key)}
+              className={`w-full flex items-center gap-3 p-2.5 mb-2 rounded-(--r-md) text-left pressable transition-colors ${
+                on ? "bg-s3 ring-1 ring-primary/45" : "bg-s3/50"
+              }`}>
+              <span className={`shrink-0 ${on ? "text-primary" : "text-dim"}`}>
+                {on ? <ICheckBox size={19} /> : <IBox size={19} />}
+              </span>
+              <Thumb coverUrl={hint.cover} title={hint.title} size={42} />
+              <span className="flex-1 min-w-0">
+                <span className="block text-[12.5px] font-semibold text-on truncate">{hint.title}</span>
+                <span className="block text-[10.5px] text-amber mt-1 truncate">
+                  新增第 {formatEpRanges(hint.newEps)} 集 · 共 {hint.newEps.length} 集
+                </span>
+              </span>
+            </button>
+          );
+        }) : (
+          <div className="flex flex-col items-center justify-center py-10 text-center">
+            <div className="text-[12.5px] font-semibold text-on/80">没有可下载的新剧集</div>
+            <div className="text-[10.5px] text-dim mt-1">可点「重新检查」再扫描一次，或稍后再来看看</div>
           </div>
         )}
-      </Modal>
+      </div>
+      <div className="shrink-0 px-4 pt-2 pb-4 border-t border-on/8">
+        <button disabled={!pickedUpdates.length || !!pending} onClick={downloadPickedUpdates}
+          className={`w-full h-11 rounded-(--r-ctl) text-[12.5px] font-bold pressable disabled:opacity-50 ${
+            pickedUpdates.length ? "bg-primary text-on-primary" : "bg-s3 text-dim"
+          }`}>
+          {pending === "update-download"
+            ? "正在加入下载队列…"
+            : pickedUpdates.length
+              ? `一键更新所选（${pickedUpdates.length} 部 · ${pickedUpdateEps} 集）`
+              : "请选择要更新的剧集"}
+        </button>
+      </div>
+    </div>
+  );
 
-      {/* 下载设置弹窗：同时下载任务数 + 保存位置 */}
-      <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} width={360}>
+  const confirmModal = (
+    <Modal open={confirmOpen} onClose={() => { if (!pending) closeConfirm(); }} width={360}>
+      {confirm && (
         <div className="p-5">
-          <div className="flex items-center justify-between">
-            <div className="text-[15px] font-bold text-on">下载设置</div>
-            <CloseBtn onClick={() => setSettingsOpen(false)} />
-          </div>
-          <div className="text-[11.5px] text-mut mt-3">同时下载任务数</div>
-          <div className="flex items-center gap-1.5 mt-2">
-            {[1, 2, 3, 4, 5].map((n) => (
-              <button key={n} disabled={pending === "concurrency"} onClick={() => changeConcurrency(n)}
-                aria-pressed={n === concurrency} aria-label={`同时下载 ${n} 个任务`}
-                className={`flex-1 h-10 rounded-(--r-sm) text-[13px] font-bold tabular-nums pressable disabled:opacity-50 ${
-                  n === concurrency ? "bg-primary text-on-primary" : "bg-s4 text-on/80"
-                }`}>
-                {n}
-              </button>
-            ))}
-          </div>
-          <div className="text-[10.5px] text-dim mt-2 leading-relaxed">
-            默认 3 · 最大 5。调大后立即补充下载位；调小不会中断正在下载的任务，只是不再接新任务。
-            {runningCount > 1 ? ` 当前 ${runningCount} 个任务并行。` : ""}
-          </div>
-          <div className="mt-4 pt-3 border-t border-on/8">
-            <div className="text-[10.5px] text-dim">保存位置</div>
-            <div className="text-[11.5px] text-on/85 mt-1 break-all">{dirPath || "默认下载目录"}</div>
-            {canOpenFolder && (
-              <button onClick={() => openDir()}
-                className="mt-2 inline-flex items-center gap-1.5 h-8 px-3 rounded-(--r-ctl) bg-s4 text-[11.5px] text-on/85 pressable">
-                <IFolderOpen size={12} />打开下载文件夹
-              </button>
-            )}
+          <div className="text-[15px] font-bold text-on leading-snug">{confirm.title}</div>
+          <div className="text-[12px] text-mut mt-2 leading-relaxed whitespace-pre-line">{confirm.message}</div>
+          <div className="mt-5 flex flex-col gap-2">
+            <button disabled={!!pending}
+              onClick={() => {
+                const c = confirm;
+                closeConfirm();
+                void c.onConfirm();
+              }}
+              className={`w-full h-10 rounded-(--r-ctl) text-[12.5px] font-bold pressable disabled:opacity-50 ${
+                confirm.danger ? "bg-danger text-on-danger" : "bg-primary text-on-primary"
+              }`}>
+              {confirm.confirmLabel}
+            </button>
+            <button disabled={!!pending} onClick={closeConfirm}
+              className="w-full h-9 rounded-(--r-ctl) text-[12px] text-mut pressable disabled:opacity-50">取消</button>
           </div>
         </div>
-      </Modal>
+      )}
+    </Modal>
+  );
+
+  const settingsModal = (
+    <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} width={360}>
+      <div className="p-5">
+        <div className="flex items-center justify-between">
+          <div className="text-[15px] font-bold text-on">下载设置</div>
+          <CloseBtn onClick={() => setSettingsOpen(false)} />
+        </div>
+        <div className="text-[11.5px] text-mut mt-3">同时下载任务数</div>
+        <div className="flex items-center gap-1.5 mt-2">
+          {[1, 2, 3, 4, 5].map((n) => (
+            <button key={n} disabled={pending === "concurrency"} onClick={() => changeConcurrency(n)}
+              aria-pressed={n === concurrency} aria-label={`同时下载 ${n} 个任务`}
+              className={`flex-1 h-10 rounded-(--r-sm) text-[13px] font-bold tabular-nums pressable disabled:opacity-50 ${
+                n === concurrency ? "bg-primary text-on-primary" : "bg-s4 text-on/80"
+              }`}>
+              {n}
+            </button>
+          ))}
+        </div>
+        <div className="text-[10.5px] text-dim mt-2 leading-relaxed">
+          默认 3 · 最大 5。调大后立即补充下载位；调小不会中断正在下载的任务，只是不再接新任务。
+          {runningCount > 1 ? ` 当前 ${runningCount} 个任务并行。` : ""}
+        </div>
+        <div className="mt-4 pt-3 border-t border-on/8">
+          <div className="text-[10.5px] text-dim">保存位置</div>
+          <div className="text-[11.5px] text-on/85 mt-1 break-all">{dirPath || "默认下载目录"}</div>
+          {canOpenFolder && (
+            <button onClick={() => openDir()}
+              className="mt-2 inline-flex items-center gap-1.5 h-8 px-3 rounded-(--r-ctl) bg-s4 text-[11.5px] text-on/85 pressable">
+              <IFolderOpen size={12} />打开下载文件夹
+            </button>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+
+  /** 安卓（移动端）下载页控制器：聚合数据与操作，由 AndroidDownloads 负责界面 */
+  const changeSelectMode = (on: boolean) => {
+    setSelectMode(on);
+    setCheckedIds(new Set());
+  };
+
+  const androidCtrl: AndroidDownloadsCtrl = {
+    tasks,
+    sortedTasks: sorted,
+    filter,
+    setFilter,
+    disk,
+    diskLoading,
+    diskError,
+    pending,
+    totalBytes: totalLocalBytes,
+    totalFiles: totalLocalFiles,
+    dirPath,
+    concurrency,
+    activeCount,
+    resumableCount,
+    finishedCount: finished,
+    errorCount,
+    unfinishedCount: unfinished,
+    totalSpeed,
+    updatesByKey: updates,
+    updateList,
+    updateEpsTotal,
+    checkingAll,
+    lastCheck,
+    onCheckAll: checkAllUpdates,
+    onOpenUpdates: openUpdateSheet,
+    onPlayTask: playTask,
+    onOpenTaskPage: openTaskPage,
+    onPauseTask: doPause,
+    onResumeTask: doResume,
+    onRetryEpisode: (task, ep) => {
+      void run(`ep:${task.id}:${ep}`, () => retryEpisode(task.id, ep), "重试失败");
+    },
+    onRemoveTask: askRemoveTask,
+    onDeleteEpisode: askDeleteEpisode,
+    onPauseAll: doPauseAll,
+    onResumeAll: doResumeAll,
+    onRefresh: refreshAll,
+    onRescan: () => { void run("scan", () => loadDisk(false), "扫描下载目录失败"); },
+    onOpenFolderPage: openFolderPage,
+    onDeleteFolder: askDeleteFolder,
+    onDeleteDiskFile: askDeleteDiskFile,
+    onDeleteOrphans: askDeleteOrphans,
+    selectMode,
+    onSetSelectMode: changeSelectMode,
+    checkedIds,
+    toggleChecked,
+    toggleSelectAll,
+    allChecked,
+    pickedActiveCount: pickedActive.length,
+    pickedResumableCount: pickedResumable.length,
+    pickedErrorCount: pickedError.length,
+    onBatchPause: batchPause,
+    onBatchResume: batchResume,
+    onBatchRetry: batchRetry,
+    onBatchRemove: askBatchRemoveRecords,
+    onSetConcurrency: changeConcurrency,
+    onBack,
+  };
+
+  const closeUpdateSheet = () => { if (pending !== "update-download") setUpdateSheetOpen(false); };
+
+  return (
+    <div className="absolute inset-0 bg-bg flex flex-col">
+      {isMobile ? (
+        <AndroidDownloads ctrl={androidCtrl} />
+      ) : (
+        <>
+          {header}
+
+          {desktop ? (
+            <div className="flex-1 min-h-0 flex flex-col w-full max-w-[1280px] mx-auto px-4 pt-3 pb-4">
+              {renderOverview()}
+              {renderTabs()}
+              {filter === "files" ? (
+                <div className="flex-1 min-h-0 scroll-y pr-1 -mr-1 pb-2 max-w-[860px] w-full">{renderDiskView()}</div>
+              ) : (
+                <div className="flex-1 min-h-0 flex gap-4">
+                  <div className="w-[400px] xl:w-[440px] shrink-0 min-h-0 scroll-y pr-1 -mr-1 pb-2">
+                    {renderTaskList()}
+                  </div>
+                  <div className="flex-1 min-w-0 min-h-0 scroll-y rounded-(--r-lg) bg-s1 elev-1">
+                    {renderTaskDetail()}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex-1 min-h-0 scroll-y px-4 pt-3 pb-10">
+              {renderOverview()}
+              {renderTabs()}
+              {filter === "files" ? renderDiskView() : renderTaskList()}
+            </div>
+          )}
+
+          {selectMode && renderBatchBar()}
+        </>
+      )}
+
+      {/* 确认弹窗：移除记录 / 删除本地文件等危险操作统一二次确认 */}
+      {confirmModal}
+
+      {/* 桌面下载设置弹窗（安卓端在 AndroidDownloads 内用底部弹层实现） */}
+      {!isMobile && settingsModal}
+
+      {/* 可更新剧集选择：桌面居中弹窗 / 移动端底部弹层，默认全选可取消 */}
+      {isMobile ? (
+        <Sheet open={updateSheetOpen} onClose={closeUpdateSheet}>
+          <div style={{ height: "min(72vh, 520px)" }}>{renderUpdatePanel()}</div>
+        </Sheet>
+      ) : (
+        <Modal open={updateSheetOpen} onClose={closeUpdateSheet} width={430}>
+          <div style={{ height: "min(520px, calc(100vh - 96px))" }}>{renderUpdatePanel()}</div>
+        </Modal>
+      )}
     </div>
   );
 }
